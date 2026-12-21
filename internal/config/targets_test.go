@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -44,6 +45,45 @@ func TestStandaloneTargetsLoadAndSave(t *testing.T) {
 	}
 }
 
+func TestLoadTargetsFileRejectsUnknownKeys(t *testing.T) {
+	tmpDir := t.TempDir()
+	targetsPath := filepath.Join(tmpDir, "targets.yaml")
+
+	// `devices:` is the config.yaml key; in targets.yaml it is a typo that
+	// used to be silently discarded, leaving zero targets.
+	badYAML := `
+devices:
+  - id: "typo-device"
+    host: "10.0.0.1"
+    port: 5900
+`
+	if err := os.WriteFile(targetsPath, []byte(badYAML), 0640); err != nil {
+		t.Fatalf("write targets failed: %v", err)
+	}
+
+	if _, err := LoadTargetsFile(targetsPath); err == nil {
+		t.Fatal("expected unknown-key error for devices: in targets.yaml")
+	} else if !strings.Contains(err.Error(), "devices") {
+		t.Fatalf("expected error to name the unknown field, got: %v", err)
+	}
+}
+
+func TestLoadTargetsFileEmptyIsNotAnError(t *testing.T) {
+	tmpDir := t.TempDir()
+	targetsPath := filepath.Join(tmpDir, "targets.yaml")
+	if err := os.WriteFile(targetsPath, nil, 0640); err != nil {
+		t.Fatalf("write empty targets failed: %v", err)
+	}
+
+	targets, err := LoadTargetsFile(targetsPath)
+	if err != nil {
+		t.Fatalf("empty targets file should not error: %v", err)
+	}
+	if len(targets) != 0 {
+		t.Fatalf("expected no targets, got %d", len(targets))
+	}
+}
+
 func TestDualConfigLoadPrecedence(t *testing.T) {
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
@@ -54,6 +94,7 @@ server:
   web_bind: "127.0.0.1:8080"
 devices:
   - id: "inline-device"
+    name: "Inline Device"
     host: "10.0.0.1"
     port: 5900
     enabled: true
@@ -75,6 +116,7 @@ devices:
 	standaloneTargets := []DeviceConfig{
 		{
 			ID:          "standalone-target",
+			Name:        "Standalone Target",
 			Host:        "10.0.0.2",
 			Port:        5900,
 			VirtualPort: 5930,

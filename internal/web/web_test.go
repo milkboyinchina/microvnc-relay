@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -22,6 +23,13 @@ import (
 )
 
 func setupTestWebServer(t *testing.T, authEnabled bool) (*Server, *config.Config, *proxy.TrafficMeter, *logger.Logger) {
+	t.Helper()
+	return setupTestWebServerWithConfig(t, authEnabled, nil)
+}
+
+// setupTestWebServerWithConfig lets a test adjust the config before the server
+// (and its background readers) start, avoiding races on live fields.
+func setupTestWebServerWithConfig(t *testing.T, authEnabled bool, mutate func(*config.Config)) (*Server, *config.Config, *proxy.TrafficMeter, *logger.Logger) {
 	t.Helper()
 
 	cfg := config.DefaultConfig()
@@ -42,6 +50,10 @@ func setupTestWebServer(t *testing.T, authEnabled bool) (*Server, *config.Config
 			VirtualPort: 5910,
 			Enabled:     true,
 		},
+	}
+
+	if mutate != nil {
+		mutate(cfg)
 	}
 
 	meter := proxy.NewTrafficMeter(true)
@@ -573,7 +585,7 @@ devices:
 	addr := "http://" + server.Addr()
 
 	// POST must fail with 500 and leave the existing device list untouched.
-	newDev := config.DeviceConfig{ID: "new", Host: "127.0.0.1", Port: 5901, VirtualPort: 5911, Enabled: true}
+	newDev := config.DeviceConfig{ID: "new", Name: "New", Host: "127.0.0.1", Port: 5901, VirtualPort: 5911, Enabled: true}
 	body, _ := json.Marshal(newDev)
 	respPost, err := http.Post(addr+"/api/v1/devices", "application/json", bytes.NewReader(body))
 	if err != nil {
@@ -676,7 +688,7 @@ devices: []
 	defer server.Stop(context.Background())
 
 	addr := "http://" + server.Addr()
-	dev := config.DeviceConfig{ID: "blocked", Host: "127.0.0.1", Port: 5900, VirtualPort: blockedPort, Enabled: true}
+	dev := config.DeviceConfig{ID: "blocked", Name: "Blocked", Host: "127.0.0.1", Port: 5900, VirtualPort: blockedPort, Enabled: true}
 	body, _ := json.Marshal(dev)
 	resp, err := http.Post(addr+"/api/v1/devices", "application/json", bytes.NewReader(body))
 	if err != nil {
@@ -702,7 +714,7 @@ devices: []
 	freePort := freeLn.Addr().(*net.TCPAddr).Port
 	_ = freeLn.Close()
 
-	stable := config.DeviceConfig{ID: "stable", Host: "127.0.0.1", Port: 5900, VirtualPort: freePort, Enabled: true}
+	stable := config.DeviceConfig{ID: "stable", Name: "Stable", Host: "127.0.0.1", Port: 5900, VirtualPort: freePort, Enabled: true}
 	stableBody, _ := json.Marshal(stable)
 	respCreate, err := http.Post(addr+"/api/v1/devices", "application/json", bytes.NewReader(stableBody))
 	if err != nil {
@@ -735,6 +747,235 @@ devices: []
 	}
 	if got.VirtualPort != freePort {
 		t.Fatalf("failed update changed virtual_port: got %d want %d", got.VirtualPort, freePort)
+	}
+}
+
+func TestAPICacheControlAndUnifiedErrors(t *testing.T) {
+	server, _, _, _ := setupTestWebServer(t, false)
+	defer server.Stop(context.Background())
+	addr := "http://" + server.Addr()
+
+	// API responses must never be cached.
+	resp, err := http.Get(addr + "/api/v1/auth/status")
+	if err != nil {
+		t.Fatalf("GET auth status: %v", err)
+	}
+	_ = resp.Body.Close()
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("expected Cache-Control: no-store, got %q", got)
+	}
+
+	// A wrong method is a JSON error with an Allow header, not text/plain.
+	req, _ := http.NewRequest(http.MethodPost, addr+"/api/v1/auth/status", nil)
+	resp405, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST auth status: %v", err)
+	}
+	defer resp405.Body.Close()
+	if resp405.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405, got %d", resp405.StatusCode)
+	}
+	if allow := resp405.Header.Get("Allow"); allow != http.MethodGet {
+		t.Fatalf("expected Allow: GET, got %q", allow)
+	}
+	if ct := resp405.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Fatalf("expected JSON error, got Content-Type %q", ct)
+	}
+	var errBody map[string]string
+	if err := json.NewDecoder(resp405.Body).Decode(&errBody); err != nil || errBody["error"] == "" {
+		t.Fatalf("expected JSON error envelope, got %v (decode err %v)", errBody, err)
+	}
+}
+
+func TestDeviceRoutesRejectExtraSegments(t *testing.T) {
+	server, _, _, _ := setupTestWebServer(t, false)
+	defer server.Stop(context.Background())
+	addr := "http://" + server.Addr()
+
+	cases := []struct {
+		method string
+		path   string
+		want   int
+		allow  string
+	}{
+		// Extra path segments are never treated as a device ID.
+		{http.MethodPut, "/api/v1/devices/lab-rpi/extra", http.StatusNotFound, ""},
+		{http.MethodDelete, "/api/v1/devices/lab-rpi/extra/more", http.StatusNotFound, ""},
+		// Wrong method on an existing route shape gets a JSON 405 + Allow.
+		{http.MethodGet, "/api/v1/devices/lab-rpi", http.StatusMethodNotAllowed, "PUT, DELETE"},
+		{http.MethodGet, "/api/v1/devices/lab-rpi/test", http.StatusMethodNotAllowed, "POST"},
+		// Non-URL-safe IDs are rejected before any device action.
+		{http.MethodPut, "/api/v1/devices/bad%2Fid", http.StatusBadRequest, ""},
+	}
+
+	for _, tc := range cases {
+		req, err := http.NewRequest(tc.method, addr+tc.path, nil)
+		if err != nil {
+			t.Fatalf("%s %s: %v", tc.method, tc.path, err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", tc.method, tc.path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Errorf("%s %s: want %d, got %d", tc.method, tc.path, tc.want, resp.StatusCode)
+		}
+		if tc.allow != "" && resp.Header.Get("Allow") != tc.allow {
+			t.Errorf("%s %s: want Allow %q, got %q", tc.method, tc.path, tc.allow, resp.Header.Get("Allow"))
+		}
+	}
+}
+
+func TestDeviceMaxDevicesEnforcedByAPI(t *testing.T) {
+	server, cfg, _, _ := setupTestWebServerWithConfig(t, false, func(cfg *config.Config) {
+		// The default device list already has one entry.
+		cfg.ConnectionLimits.MaxDevices = 1
+	})
+	defer server.Stop(context.Background())
+	addr := "http://" + server.Addr()
+
+	body, _ := json.Marshal(config.DeviceConfig{
+		ID: "second", Name: "Second", Host: "127.0.0.1", Port: 5901, Enabled: true,
+	})
+	resp, err := http.Post(addr+"/api/v1/devices", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("POST second device: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 at max_devices, got %d", resp.StatusCode)
+	}
+	var errBody map[string]string
+	_ = json.NewDecoder(resp.Body).Decode(&errBody)
+	if !strings.Contains(errBody["error"], "max_devices") {
+		t.Fatalf("expected max_devices detail, got %q", errBody["error"])
+	}
+	if _, ok := cfg.FindDevice("second"); ok {
+		t.Fatal("device over the limit must not be stored")
+	}
+}
+
+// TestDeviceAPIRejectsEmptyName covers R-05: the REST API rejects devices with
+// empty or whitespace-only names with 400 instead of relying on the browser
+// form's required attribute. Rejected writes must not mutate the device list.
+func TestDeviceAPIRejectsEmptyName(t *testing.T) {
+	server, cfg, _, _ := setupTestWebServer(t, false)
+	defer server.Stop(context.Background())
+	addr := "http://" + server.Addr()
+
+	for _, name := range []string{"", "   ", "\t\n"} {
+		// POST: a new device with an empty name must be rejected.
+		body, _ := json.Marshal(config.DeviceConfig{
+			ID: "nameless", Name: name, Host: "192.168.1.55", Port: 5900, VirtualPort: 5912, Enabled: true,
+		})
+		resp, err := http.Post(addr+"/api/v1/devices", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("POST device with name %q: %v", name, err)
+		}
+		var errBody map[string]string
+		_ = json.NewDecoder(resp.Body).Decode(&errBody)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("POST name %q: expected 400, got %d", name, resp.StatusCode)
+		}
+		if !strings.Contains(errBody["error"], "empty name") {
+			t.Fatalf("POST name %q: expected 'empty name' detail, got %q", name, errBody["error"])
+		}
+
+		// PUT: updating an existing device to an empty name must be rejected too.
+		putBody, _ := json.Marshal(config.DeviceConfig{
+			ID: "lab-rpi", Name: name, Host: "127.0.0.1", Port: 5900, VirtualPort: 5910, Enabled: true,
+		})
+		req, _ := http.NewRequest(http.MethodPut, addr+"/api/v1/devices/lab-rpi", bytes.NewReader(putBody))
+		req.Header.Set("Content-Type", "application/json")
+		respPut, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("PUT device with name %q: %v", name, err)
+		}
+		respPut.Body.Close()
+		if respPut.StatusCode != http.StatusBadRequest {
+			t.Fatalf("PUT name %q: expected 400, got %d", name, respPut.StatusCode)
+		}
+	}
+
+	if _, ok := cfg.FindDevice("nameless"); ok {
+		t.Fatal("empty-name device must not be stored")
+	}
+	// The rejected PUT must leave the existing device untouched.
+	if dev, ok := cfg.FindDevice("lab-rpi"); !ok || dev.Name != "Lab Pi" {
+		t.Fatalf("rejected PUT mutated the device: %+v ok=%v", dev, ok)
+	}
+}
+
+// TestValidDeviceIDRequiresLowercaseSlug covers R-10: the route/API check and
+// the config validator must agree on the lowercase slug format.
+func TestValidDeviceIDRequiresLowercaseSlug(t *testing.T) {
+	for _, id := range []string{"lab-rpi", "a", "kiosk-02", "dev_1.x", strings.Repeat("a", 64)} {
+		if !validDeviceID(id) {
+			t.Errorf("validDeviceID(%q) = false; want true", id)
+		}
+	}
+	for _, id := range []string{"Lab-Rpi", "UPPER", "-leading", ".dot", "_under", "bad/id", "", strings.Repeat("a", 65)} {
+		if validDeviceID(id) {
+			t.Errorf("validDeviceID(%q) = true; want false", id)
+		}
+	}
+}
+
+// TestDeviceMutationDoesNotLeakReloadError covers R-01: a Mode 1 reload error
+// is logged, never serialized into bind_error.
+func TestDeviceMutationDoesNotLeakReloadError(t *testing.T) {
+	const secret = "internal-listener-detail"
+
+	cfg := config.DefaultConfig()
+	cfg.Server.WebBind = "127.0.0.1:0"
+	cfg.Features.WebUIEnabled = true
+	cfg.Security.AuthEnabled = false
+	cfg.Devices = nil
+
+	meter := proxy.NewTrafficMeter(false)
+	appLogger, err := logger.New(cfg.Logging, io.Discard)
+	if err != nil {
+		t.Fatalf("logger.New: %v", err)
+	}
+	pinger := telemetry.NewPinger(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil)
+	server, err := NewServer(cfg, "", meter, pinger, appLogger, func([]config.DeviceConfig) error {
+		return errors.New(secret)
+	}, "test")
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := server.Start(); err != nil {
+		t.Fatalf("server.Start: %v", err)
+	}
+	defer server.Stop(context.Background())
+
+	addr := "http://" + server.Addr()
+	dev := config.DeviceConfig{ID: "leak-check", Name: "Leak Check", Host: "127.0.0.1", Port: 5900, VirtualPort: 5999, Enabled: true}
+	body, _ := json.Marshal(dev)
+	resp, err := http.Post(addr+"/api/v1/devices", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("POST device: %v", err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+
+	if strings.Contains(string(raw), secret) {
+		t.Fatalf("internal reload error leaked to the client: %s", raw)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("decode response %q: %v", raw, err)
+	}
+	if be, _ := payload["bind_error"].(string); be != "" {
+		t.Fatalf("bind_error = %q; want empty (no per-device bind failure)", be)
+	}
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 on activation failure, got %d", resp.StatusCode)
+	}
+	if _, ok := cfg.FindDevice("leak-check"); ok {
+		t.Fatal("activation failure must roll the device back")
 	}
 }
 

@@ -61,8 +61,8 @@ type Session struct {
 	meter           *TrafficMeter
 	rxBytes         atomic.Uint64
 	txBytes         atomic.Uint64
-	lastRxBytes     uint64
-	lastTxBytes     uint64
+	lastRxBytes     atomic.Uint64
+	lastTxBytes     atomic.Uint64
 	rxBytesSec      atomic.Uint64
 	txBytesSec      atomic.Uint64
 	clientRTTMicros atomic.Int64
@@ -381,12 +381,21 @@ func (tm *TrafficMeter) UpdateDeviceTargetRTT(deviceID string, rtt time.Duration
 	}
 }
 
+// sampleTCPInfoRTT is a test seam for the Hop 1 syscall; production uses the
+// kernel TCP_INFO read directly.
+var sampleTCPInfoRTT = telemetry.ExtractTCPInfoRTT
+
+// sessionDeltaSwapHook is a test seam invoked after a session's byte counters
+// are read and before they are swapped into the delta baseline. It lets a test
+// pin the swap window while ResetCounters runs.
+var sessionDeltaSwapHook func()
+
 // SampleTick should be called once per second (1Hz) to update instantaneous bytes/sec,
 // sample Hop 1 kernel TCP_INFO RTT for active sessions, and record 1-minute buckets into the 24-hour ring buffer.
 func (tm *TrafficMeter) SampleTick() {
+	// Phase 1: update global counters and take a session snapshot under the
+	// lock. No syscalls here.
 	tm.mu.Lock()
-	defer tm.mu.Unlock()
-
 	currRx := tm.totalRx.Load()
 	currTx := tm.totalTx.Load()
 
@@ -403,26 +412,9 @@ func (tm *TrafficMeter) SampleTick() {
 	tm.totalRxSec.Store(deltaRx)
 	tm.totalTxSec.Store(deltaTx)
 
+	sessions := make([]*Session, 0, len(tm.sessions))
 	for _, s := range tm.sessions {
-		sRx := s.rxBytes.Load()
-		sTx := s.txBytes.Load()
-		var sDeltaRx, sDeltaTx uint64
-		if sRx >= s.lastRxBytes {
-			sDeltaRx = sRx - s.lastRxBytes
-		}
-		if sTx >= s.lastTxBytes {
-			sDeltaTx = sTx - s.lastTxBytes
-		}
-		s.lastRxBytes = sRx
-		s.lastTxBytes = sTx
-		s.rxBytesSec.Store(sDeltaRx)
-		s.txBytesSec.Store(sDeltaTx)
-
-		if conn := s.ClientConn(); conn != nil {
-			if rtt, err := telemetry.ExtractTCPInfoRTT(conn); err == nil && rtt > 0 {
-				s.SetClientRTT(rtt)
-			}
-		}
+		sessions = append(sessions, s)
 	}
 
 	tm.minuteRxAccum += deltaRx
@@ -438,6 +430,38 @@ func (tm *TrafficMeter) SampleTick() {
 		tm.minuteRxAccum = 0
 		tm.minuteTxAccum = 0
 		tm.tickCount = 0
+	}
+	tm.mu.Unlock()
+
+	// Phase 2: per-session deltas and TCP_INFO outside the lock. The syscall
+	// can be slow on a Pi and must not block registration or /api/v1/sessions.
+	// The counter read and baseline swap stay under the read lock so a
+	// concurrent ResetCounters cannot republish lifetime bytes as a burst.
+	for _, s := range sessions {
+		tm.mu.RLock()
+		sRx := s.rxBytes.Load()
+		sTx := s.txBytes.Load()
+		if sessionDeltaSwapHook != nil {
+			sessionDeltaSwapHook()
+		}
+		prevRx := s.lastRxBytes.Swap(sRx)
+		prevTx := s.lastTxBytes.Swap(sTx)
+		var sDeltaRx, sDeltaTx uint64
+		if sRx >= prevRx {
+			sDeltaRx = sRx - prevRx
+		}
+		if sTx >= prevTx {
+			sDeltaTx = sTx - prevTx
+		}
+		s.rxBytesSec.Store(sDeltaRx)
+		s.txBytesSec.Store(sDeltaTx)
+		tm.mu.RUnlock()
+
+		if conn := s.ClientConn(); conn != nil {
+			if rtt, err := sampleTCPInfoRTT(conn); err == nil && rtt > 0 {
+				s.SetClientRTT(rtt)
+			}
+		}
 	}
 }
 
@@ -474,8 +498,8 @@ func (tm *TrafficMeter) ResetCounters() {
 	for _, s := range tm.sessions {
 		s.rxBytes.Store(0)
 		s.txBytes.Store(0)
-		s.lastRxBytes = 0
-		s.lastTxBytes = 0
+		s.lastRxBytes.Store(0)
+		s.lastTxBytes.Store(0)
 		s.rxBytesSec.Store(0)
 		s.txBytesSec.Store(0)
 	}

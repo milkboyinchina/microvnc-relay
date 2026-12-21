@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -160,5 +161,386 @@ func TestWSHubEvictsOldestClientAtCap(t *testing.T) {
 	}
 	if stats.Evicted != 1 {
 		t.Fatalf("expected 1 eviction, got %d", stats.Evicted)
+	}
+}
+
+// writeClientFrame sends one masked (or deliberately unmasked) client frame.
+func (c *wsTestConn) writeClientFrame(t *testing.T, fin bool, rsv byte, opcode byte, payload []byte, masked bool) {
+	t.Helper()
+	b0 := opcode | rsv
+	if fin {
+		b0 |= 0x80
+	}
+	frame := []byte{b0}
+	var maskBit byte
+	if masked {
+		maskBit = 0x80
+	}
+	switch n := len(payload); {
+	case n <= 125:
+		frame = append(frame, maskBit|byte(n))
+	case n <= 65535:
+		frame = append(frame, maskBit|126, byte(n>>8), byte(n))
+	default:
+		frame = append(frame, maskBit|127)
+		var ext [8]byte
+		binary.BigEndian.PutUint64(ext[:], uint64(n))
+		frame = append(frame, ext[:]...)
+	}
+	if masked {
+		mask := [4]byte{0x12, 0x34, 0x56, 0x78}
+		frame = append(frame, mask[:]...)
+		for i, b := range payload {
+			frame = append(frame, b^mask[i%4])
+		}
+	} else {
+		frame = append(frame, payload...)
+	}
+	if _, err := c.conn.Write(frame); err != nil {
+		t.Fatalf("write client frame: %v", err)
+	}
+}
+
+// readServerFrame reads one unmasked server frame.
+func readServerFrame(t *testing.T, br *bufio.Reader) (byte, []byte) {
+	t.Helper()
+	var header [2]byte
+	if _, err := io.ReadFull(br, header[:]); err != nil {
+		t.Fatalf("read server frame header: %v", err)
+	}
+	opcode := header[0] & 0x0f
+	length := int(header[1] & 0x7f)
+	switch length {
+	case 126:
+		var ext [2]byte
+		if _, err := io.ReadFull(br, ext[:]); err != nil {
+			t.Fatalf("read server frame length: %v", err)
+		}
+		length = int(binary.BigEndian.Uint16(ext[:]))
+	case 127:
+		var ext [8]byte
+		if _, err := io.ReadFull(br, ext[:]); err != nil {
+			t.Fatalf("read server frame length: %v", err)
+		}
+		length = int(binary.BigEndian.Uint64(ext[:]))
+	}
+	payload := make([]byte, length)
+	if _, err := io.ReadFull(br, payload); err != nil {
+		t.Fatalf("read server frame payload: %v", err)
+	}
+	return opcode, payload
+}
+
+func newWSHubServer(t *testing.T) (*WSHub, string) {
+	t.Helper()
+	hub := NewWSHub()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = hub.HandleUpgrade(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(hub.Close)
+	return hub, strings.TrimPrefix(srv.URL, "http://")
+}
+
+func TestWSHubRejectsUnmaskedClientFrame(t *testing.T) {
+	_, addr := newWSHubServer(t)
+	_, c := wsHandshake(t, addr, "http://"+addr, "13")
+	if c == nil {
+		t.Fatal("websocket was not upgraded")
+	}
+	defer c.conn.Close()
+
+	c.writeClientFrame(t, true, 0, 0x9, []byte("ping"), false)
+	opcode, payload := readServerFrame(t, c.br)
+	if opcode != 0x8 || binary.BigEndian.Uint16(payload[:2]) != wsCloseProtocolError {
+		t.Fatalf("expected close 1002 for unmasked frame, got opcode 0x%x payload %v", opcode, payload)
+	}
+}
+
+func TestWSHubRejectsNonzeroRSV(t *testing.T) {
+	_, addr := newWSHubServer(t)
+	_, c := wsHandshake(t, addr, "http://"+addr, "13")
+	if c == nil {
+		t.Fatal("websocket was not upgraded")
+	}
+	defer c.conn.Close()
+
+	c.writeClientFrame(t, true, 0x40, 0x9, nil, true)
+	opcode, payload := readServerFrame(t, c.br)
+	if opcode != 0x8 || binary.BigEndian.Uint16(payload[:2]) != wsCloseProtocolError {
+		t.Fatalf("expected close 1002 for RSV bits, got opcode 0x%x payload %v", opcode, payload)
+	}
+}
+
+func TestWSHubRejectsOversizedControlFrame(t *testing.T) {
+	_, addr := newWSHubServer(t)
+	_, c := wsHandshake(t, addr, "http://"+addr, "13")
+	if c == nil {
+		t.Fatal("websocket was not upgraded")
+	}
+	defer c.conn.Close()
+
+	// A ping with a 126-byte payload must use extended length encoding and is
+	// illegal for a control frame regardless of its actual size.
+	payload := make([]byte, 126)
+	c.writeClientFrame(t, true, 0, 0x9, payload, true)
+	opcode, got := readServerFrame(t, c.br)
+	if opcode != 0x8 || binary.BigEndian.Uint16(got[:2]) != wsCloseProtocolError {
+		t.Fatalf("expected close 1002 for oversized control frame, got opcode 0x%x payload %v", opcode, got)
+	}
+}
+
+func TestWSHubPingPong(t *testing.T) {
+	_, addr := newWSHubServer(t)
+	_, c := wsHandshake(t, addr, "http://"+addr, "13")
+	if c == nil {
+		t.Fatal("websocket was not upgraded")
+	}
+	defer c.conn.Close()
+
+	c.writeClientFrame(t, true, 0, 0x9, []byte("hi"), true)
+	opcode, payload := readServerFrame(t, c.br)
+	if opcode != 0xA || string(payload) != "hi" {
+		t.Fatalf("expected pong with payload, got opcode 0x%x payload %q", opcode, payload)
+	}
+}
+
+func TestWSHubRejectsInvalidCloseCode(t *testing.T) {
+	_, addr := newWSHubServer(t)
+	_, c := wsHandshake(t, addr, "http://"+addr, "13")
+	if c == nil {
+		t.Fatal("websocket was not upgraded")
+	}
+	defer c.conn.Close()
+
+	payload := []byte{0x03, 0xED} // 1005 is reserved and must never appear on the wire
+	c.writeClientFrame(t, true, 0, 0x8, payload, true)
+	opcode, got := readServerFrame(t, c.br)
+	if opcode != 0x8 || binary.BigEndian.Uint16(got[:2]) != wsCloseProtocolError {
+		t.Fatalf("expected close 1002 for invalid close code, got opcode 0x%x payload %v", opcode, got)
+	}
+}
+
+// TestHandleUpgradeFailuresWriteHTTPError covers R-07: rejected upgrades must
+// answer with an HTTP error instead of an empty 200.
+func TestHandleUpgradeFailuresWriteHTTPError(t *testing.T) {
+	hub := NewWSHub()
+	const goodKey = "dGhlIHNhbXBsZSBub25jZQ=="
+	cases := []struct {
+		name    string
+		headers map[string]string
+	}{
+		{
+			name:    "missing upgrade",
+			headers: map[string]string{"Connection": "Upgrade", "Sec-WebSocket-Key": goodKey, "Sec-WebSocket-Version": "13"},
+		},
+		{
+			name:    "missing connection",
+			headers: map[string]string{"Upgrade": "websocket", "Sec-WebSocket-Key": goodKey, "Sec-WebSocket-Version": "13"},
+		},
+		{
+			name:    "missing key",
+			headers: map[string]string{"Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Version": "13"},
+		},
+		{
+			name:    "invalid key",
+			headers: map[string]string{"Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Key": "not-base64", "Sec-WebSocket-Version": "13"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			rec := httptest.NewRecorder()
+			if err := hub.HandleUpgrade(rec, req); err == nil {
+				t.Fatal("expected HandleUpgrade to fail")
+			}
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d", rec.Code)
+			}
+			if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+				t.Fatalf("expected JSON error body, got Content-Type %q", ct)
+			}
+		})
+	}
+}
+
+// TestValidCloseCodeRegistered covers R-08: 1012-1014 are registered codes
+// (the hub itself sends 1013), while 1004-1006 and 1015 stay invalid on wire.
+func TestValidCloseCodeRegistered(t *testing.T) {
+	for _, code := range []uint16{1000, 1001, 1002, 1003, 1007, 1011, 1012, 1013, 1014, 3000, 4999} {
+		if !validCloseCode(code) {
+			t.Errorf("validCloseCode(%d) = false; want true", code)
+		}
+	}
+	for _, code := range []uint16{0, 999, 1004, 1005, 1006, 1015, 2999, 5000} {
+		if validCloseCode(code) {
+			t.Errorf("validCloseCode(%d) = true; want false", code)
+		}
+	}
+}
+
+// TestWSHubEchoesEmptyClose covers R-08: a close with no status code is
+// answered with an empty close payload, not an invented 1000.
+func TestWSHubEchoesEmptyClose(t *testing.T) {
+	_, addr := newWSHubServer(t)
+	_, c := wsHandshake(t, addr, "http://"+addr, "13")
+	if c == nil {
+		t.Fatal("websocket was not upgraded")
+	}
+	defer c.conn.Close()
+	_ = c.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+
+	c.writeClientFrame(t, true, 0, 0x8, nil, true)
+	opcode, payload := readServerFrame(t, c.br)
+	if opcode != 0x8 {
+		t.Fatalf("expected close opcode 0x8, got 0x%x", opcode)
+	}
+	if len(payload) != 0 {
+		t.Fatalf("expected empty close echo, got payload %v", payload)
+	}
+}
+
+// TestWSHubAcceptsClientClose1013 covers R-08: a peer-sent 1013 must not be
+// treated as a protocol error.
+func TestWSHubAcceptsClientClose1013(t *testing.T) {
+	_, addr := newWSHubServer(t)
+	_, c := wsHandshake(t, addr, "http://"+addr, "13")
+	if c == nil {
+		t.Fatal("websocket was not upgraded")
+	}
+	defer c.conn.Close()
+	_ = c.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+
+	c.writeClientFrame(t, true, 0, 0x8, []byte{0x03, 0xF5}, true) // 1013
+	opcode, payload := readServerFrame(t, c.br)
+	if opcode != 0x8 || len(payload) < 2 || binary.BigEndian.Uint16(payload[:2]) != wsCloseTryAgainLater {
+		t.Fatalf("expected close echo %d, got opcode 0x%x payload %v", wsCloseTryAgainLater, opcode, payload)
+	}
+}
+
+func TestFrameBudget(t *testing.T) {
+	now := time.Now()
+	b := newFrameBudget(20, 40, now)
+	for i := 0; i < 40; i++ {
+		if !b.allow(now) {
+			t.Fatalf("burst frame %d was denied", i)
+		}
+	}
+	if b.allow(now) {
+		t.Fatal("expected budget exhausted after burst")
+	}
+	if !b.allow(now.Add(100 * time.Millisecond)) {
+		t.Fatal("expected a token to refill after 100ms at 20 frames/s")
+	}
+}
+
+// blockingConn blocks Write until released or closed.
+type blockingConn struct {
+	block     chan struct{}
+	started   chan struct{}
+	startOnce sync.Once
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func newBlockingConn() *blockingConn {
+	return &blockingConn{
+		block:   make(chan struct{}),
+		started: make(chan struct{}),
+		closed:  make(chan struct{}),
+	}
+}
+
+func (c *blockingConn) Read([]byte) (int, error) { <-c.closed; return 0, io.EOF }
+func (c *blockingConn) Write(p []byte) (int, error) {
+	c.startOnce.Do(func() { close(c.started) })
+	select {
+	case <-c.block:
+		return len(p), nil
+	case <-c.closed:
+		return 0, net.ErrClosed
+	}
+}
+func (c *blockingConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return nil
+}
+func (c *blockingConn) LocalAddr() net.Addr              { return testAddr("local") }
+func (c *blockingConn) RemoteAddr() net.Addr             { return testAddr("remote") }
+func (c *blockingConn) SetDeadline(time.Time) error      { return nil }
+func (c *blockingConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *blockingConn) SetWriteDeadline(time.Time) error { return nil }
+
+type testAddr string
+
+func (a testAddr) Network() string { return "test" }
+func (a testAddr) String() string  { return string(a) }
+
+func newTestWSClient(conn net.Conn) *wsClient {
+	return &wsClient{
+		conn:      conn,
+		bufr:      bufio.NewReader(conn),
+		bufw:      bufio.NewWriter(conn),
+		send:      make(chan []byte, wsSendQueueDepth),
+		done:      make(chan struct{}),
+		createdAt: time.Now(),
+	}
+}
+
+func TestWSClientSendQueueBounded(t *testing.T) {
+	conn := newBlockingConn()
+	c := newTestWSClient(conn)
+	go c.writePump()
+	defer c.shutdown(wsCloseGoingAway, "")
+
+	payload := make([]byte, 8)
+	if !c.enqueue(payload) {
+		t.Fatal("first payload should be accepted")
+	}
+	<-conn.started // writer is now blocked in Write
+
+	for i := 0; i < wsSendQueueDepth; i++ {
+		if !c.enqueue(payload) {
+			t.Fatalf("queue should accept %d payloads", wsSendQueueDepth)
+		}
+	}
+	if c.enqueue(payload) {
+		t.Fatal("queue exceeded its configured depth")
+	}
+}
+
+func TestWSHubBroadcastEvictsStalledClient(t *testing.T) {
+	hub := NewWSHub()
+	conn := newBlockingConn()
+	c := newTestWSClient(conn)
+	hub.clients[c] = struct{}{}
+	go c.writePump()
+
+	// Oversized payloads are dropped, never queued or evicted, and the drop is
+	// counted (R-11).
+	hub.Broadcast(make([]byte, maxWSQueuedPayloadBytes+1))
+	if hub.ClientCount() != 1 || hub.Stats().Evicted != 0 {
+		t.Fatal("oversized payload must be dropped without evicting the client")
+	}
+	if got := hub.Stats().OversizedDropped; got != 1 {
+		t.Fatalf("expected oversized drop to be counted once, got %d", got)
+	}
+
+	payload := make([]byte, 16)
+	hub.Broadcast(payload)
+	<-conn.started // writer blocked; queue is now free to fill
+	hub.Broadcast(payload)
+	hub.Broadcast(payload)
+	hub.Broadcast(payload) // queue full -> evict
+
+	if got := hub.ClientCount(); got != 0 {
+		t.Fatalf("expected stalled client to be evicted, %d remain", got)
+	}
+	if got := hub.Stats().Evicted; got != 1 {
+		t.Fatalf("expected 1 eviction, got %d", got)
 	}
 }

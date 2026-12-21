@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -76,7 +77,7 @@ func NewServer(
 
 	httpServer := &http.Server{
 		Addr:              cfg.Server.WebBind,
-		Handler:           mux,
+		Handler:           noStoreAPI(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      15 * time.Second,
@@ -84,7 +85,9 @@ func NewServer(
 		MaxHeaderBytes:    16 * 1024,
 		ConnState: func(conn net.Conn, state http.ConnState) {
 			if state == http.StateNew {
-				proxy.ConfigureTCPConn(conn, cfg.ConnectionLimits.TCPKeepAliveSec, cfg.ConnectionLimits.TCPUserTimeoutSec)
+				// Snapshot per connection: SIGHUP can swap limits concurrently.
+				limits := cfg.Runtime().Limits
+				proxy.ConfigureTCPConn(conn, limits.TCPKeepAliveSec, limits.TCPUserTimeoutSec)
 			}
 		},
 	}
@@ -98,6 +101,18 @@ func NewServer(
 		wsHub:      wsHub,
 		stopCh:     make(chan struct{}),
 	}, nil
+}
+
+// noStoreAPI prevents browsers and proxies from caching API/auth responses,
+// including errors that bypass writeJSON (e.g. WebSocket upgrade rejections).
+func noStoreAPI(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Pragma", "no-cache")
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // SetBindErrorsGetter attaches a callback to inspect Mode 1 virtual port bind collisions.

@@ -18,7 +18,11 @@ go.work
 # Frontend dependencies
 web/node_modules/
 
-# Logs and runtime config
+# Logs and runtime state (never commit or package these)
+#   auth.json    - admin bcrypt hash written at first-run setup
+#   config.yaml  - deployment config (may contain credentials)
+#   targets.yaml - live device list written by the API
+#   *.log/*.pid  - disk logs (off by default) and PID files
 *.log
 /config.yaml
 /targets.yaml

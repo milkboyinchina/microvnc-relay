@@ -163,11 +163,29 @@ func (a *AdmissionController) Snapshot() AdmissionSnapshot {
 	}
 }
 
+// connUnwrapper is implemented by metered/wrapped connections that expose the
+// real socket underneath.
+type connUnwrapper interface {
+	UnderlyingConn() net.Conn
+}
+
 // RejectConn closes a TCP connection with SO_LINGER=0 so overload rejection is
-// visible as a reset instead of a half-open socket.
+// visible as a reset instead of a half-open socket. Wrappers are unwrapped so
+// the option lands on the real TCP socket.
 func RejectConn(conn net.Conn) {
 	if conn == nil {
 		return
+	}
+	for i := 0; i < 8; i++ { // bounded: defensive against cyclic wrappers
+		unwrapper, ok := conn.(connUnwrapper)
+		if !ok {
+			break
+		}
+		next := unwrapper.UnderlyingConn()
+		if next == nil || next == conn {
+			break
+		}
+		conn = next
 	}
 	if tcpConn, ok := conn.(*net.TCPConn); ok {
 		_ = tcpConn.SetLinger(0)

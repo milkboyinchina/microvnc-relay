@@ -171,17 +171,19 @@
           <input type="hidden" id="form-is-edit" value="false">
           <div class="form-group">
             <label for="form-dev-id">Device ID (Unique Slug)</label>
-            <input type="text" id="form-dev-id" class="form-control" placeholder="e.g. pi2-workbench" required>
-            <small class="form-help">Unique lowercase alphanumeric identifier.</small>
+            <input type="text" id="form-dev-id" class="form-control" placeholder="e.g. pi2-workbench" required
+                   maxlength="64" pattern="[a-z0-9][a-z0-9._-]{0,63}"
+                   title="1-64 characters: lowercase letters, digits, dot, underscore or dash; must start alphanumeric">
+            <small class="form-help">Unique lowercase alphanumeric identifier (max 64).</small>
           </div>
           <div class="form-group">
             <label for="form-dev-name">Display Name</label>
-            <input type="text" id="form-dev-name" class="form-control" placeholder="e.g. Workbench Pi 2" required>
+            <input type="text" id="form-dev-name" class="form-control" placeholder="e.g. Workbench Pi 2" required maxlength="128">
           </div>
           <div class="form-row">
             <div class="form-group col">
               <label for="form-dev-host">Target Host / IP</label>
-              <input type="text" id="form-dev-host" class="form-control" placeholder="127.0.0.1 or 192.168.1.50" required>
+              <input type="text" id="form-dev-host" class="form-control" placeholder="127.0.0.1 or 192.168.1.50" required maxlength="255">
             </div>
             <div class="form-group col">
               <label for="form-dev-port">Target Port</label>

@@ -15,21 +15,47 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 const (
-	wsMagicGUID          = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-	defaultMaxWSClients  = 8
-	maxWSFrameBytes      = 4 * 1024
-	wsWriteTimeout       = 2 * time.Second
-	wsCloseTryAgainLater = 1013
+	wsMagicGUID         = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	defaultMaxWSClients = 8
+	maxWSFrameBytes     = 4 * 1024
+	// maxWSQueuedPayloadBytes caps one telemetry payload held in a send queue.
+	maxWSQueuedPayloadBytes = 64 * 1024
+	// wsSendQueueDepth is the number of payloads queued per client. Together
+	// with maxWSQueuedPayloadBytes this bounds queued memory at 128 KiB per
+	// client (8 MiB at the 64-client hard ceiling).
+	wsSendQueueDepth = 2
+
+	wsWriteTimeout      = 2 * time.Second
+	wsCloseWriteTimeout = 250 * time.Millisecond
+	wsPingInterval      = 30 * time.Second
+	wsReadTimeout       = 90 * time.Second
+	wsFrameRatePerSec   = 20
+	wsFrameBurst        = 40
+
+	wsCloseNormal          = 1000
+	wsCloseGoingAway       = 1001
+	wsCloseProtocolError   = 1002
+	wsClosePolicyViolation = 1008
+	wsCloseTooBig          = 1009
+	wsCloseTryAgainLater   = 1013
 )
 
 type wsClient struct {
-	conn      net.Conn
-	bufr      *bufio.Reader
-	bufw      *bufio.Writer
-	mu        sync.Mutex
+	conn    net.Conn
+	bufr    *bufio.Reader
+	bufw    *bufio.Writer
+	writeMu sync.Mutex
+
+	// send is drained by one writer goroutine. Broadcast never blocks on a
+	// socket: it enqueues or evicts.
+	send   chan []byte
+	done   chan struct{}
+	closed sync.Once
+
 	createdAt time.Time
 }
 
@@ -44,21 +70,22 @@ var wsFramePool = sync.Pool{
 
 // WSStats is a point-in-time snapshot of the telemetry WebSocket hub.
 type WSStats struct {
-	Clients         int    `json:"clients"`
-	MaxClients      int    `json:"max_clients"`
-	Evicted         uint64 `json:"evicted"`
-	OriginRejected  uint64 `json:"origin_rejected"`
-	VersionRejected uint64 `json:"version_rejected"`
+	Clients          int    `json:"clients"`
+	MaxClients       int    `json:"max_clients"`
+	Evicted          uint64 `json:"evicted"`
+	OriginRejected   uint64 `json:"origin_rejected"`
+	VersionRejected  uint64 `json:"version_rejected"`
+	OversizedDropped uint64 `json:"oversized_dropped"`
 }
 
 func (c *wsClient) writeFrame(opcode byte, payload []byte) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.writeFrameLocked(opcode, payload)
+}
 
-	if c.conn == nil {
-		return net.ErrClosed
-	}
-
+// writeFrameLocked writes one unmasked server frame. The caller holds writeMu.
+func (c *wsClient) writeFrameLocked(opcode byte, payload []byte) error {
 	_ = c.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
 	defer func() {
 		_ = c.conn.SetWriteDeadline(time.Time{})
@@ -110,6 +137,82 @@ func (c *wsClient) writePongFrame(payload []byte) error {
 	return c.writeFrame(0xA, payload)
 }
 
+func (c *wsClient) writePingFrame() error {
+	return c.writeFrame(0x9, nil)
+}
+
+// enqueue offers a payload to the writer without blocking. A full queue means
+// the peer cannot keep up and the caller evicts the client.
+func (c *wsClient) enqueue(payload []byte) bool {
+	select {
+	case c.send <- payload:
+		return true
+	case <-c.done:
+		return false
+	default:
+		return false
+	}
+}
+
+// shutdown tears the client down exactly once. It only attempts a close frame
+// when the writer lock is free (TryLock), so a stalled peer can never block the
+// broadcaster; the connection close then unblocks the writer.
+func (c *wsClient) shutdown(code uint16, reason string) {
+	c.closed.Do(func() {
+		if c.writeMu.TryLock() {
+			_ = c.conn.SetWriteDeadline(time.Now().Add(wsCloseWriteTimeout))
+			if code == 0 {
+				_ = c.writeFrameLocked(0x8, nil)
+			} else {
+				_ = c.writeCloseFrameLocked(code, reason)
+			}
+			_ = c.conn.SetWriteDeadline(time.Time{})
+			c.writeMu.Unlock()
+		}
+		close(c.done)
+		_ = c.conn.Close()
+	})
+}
+
+// writeCloseFrameLocked writes a close frame while the caller already owns writeMu.
+func (c *wsClient) writeCloseFrameLocked(code uint16, reason string) error {
+	if len(reason) > 123 {
+		reason = reason[:123]
+	}
+	var closeBuf [125]byte
+	payload := closeBuf[:2+len(reason)]
+	binary.BigEndian.PutUint16(payload[:2], code)
+	copy(payload[2:], reason)
+	return c.writeFrameLocked(0x8, payload)
+}
+
+// writePump owns all outbound writes for one client: queued payloads, periodic
+// pings, and a bounded close-frame attempt during shutdown.
+func (c *wsClient) writePump() {
+	ping := time.NewTicker(wsPingInterval)
+	defer ping.Stop()
+
+	for {
+		select {
+		case payload, ok := <-c.send:
+			if !ok {
+				return
+			}
+			if err := c.writeTextFrame(payload); err != nil {
+				c.shutdown(wsCloseGoingAway, "")
+				return
+			}
+		case <-ping.C:
+			if err := c.writePingFrame(); err != nil {
+				c.shutdown(wsCloseGoingAway, "")
+				return
+			}
+		case <-c.done:
+			return
+		}
+	}
+}
+
 // WSHub coordinates pure Go RFC 6455 WebSocket clients for real-time telemetry
 // streaming. The client count is strictly bounded; when full, the oldest
 // client is evicted with a 1013 close frame.
@@ -120,9 +223,10 @@ type WSHub struct {
 
 	maxClients int
 
-	evicted         atomic.Uint64
-	originRejected  atomic.Uint64
-	versionRejected atomic.Uint64
+	evicted          atomic.Uint64
+	originRejected   atomic.Uint64
+	versionRejected  atomic.Uint64
+	oversizedDropped atomic.Uint64
 }
 
 // NewWSHub initializes the WebSocket broadcast hub.
@@ -151,37 +255,52 @@ func (h *WSHub) Stats() WSStats {
 	h.mu.RUnlock()
 
 	return WSStats{
-		Clients:         clients,
-		MaxClients:      maxClients,
-		Evicted:         h.evicted.Load(),
-		OriginRejected:  h.originRejected.Load(),
-		VersionRejected: h.versionRejected.Load(),
+		Clients:          clients,
+		MaxClients:       maxClients,
+		Evicted:          h.evicted.Load(),
+		OriginRejected:   h.originRejected.Load(),
+		VersionRejected:  h.versionRejected.Load(),
+		OversizedDropped: h.oversizedDropped.Load(),
 	}
 }
 
 // HandleUpgrade upgrades an incoming HTTP request to an RFC 6455 WebSocket
 // connection. Cross-origin requests are rejected before hijacking.
 func (h *WSHub) HandleUpgrade(w http.ResponseWriter, r *http.Request) error {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, http.MethodGet)
+		return errors.New("websocket upgrade requires GET")
+	}
 	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		writeError(w, http.StatusBadRequest, "missing or invalid Upgrade header")
 		return errors.New("missing or invalid Upgrade header")
+	}
+	if !headerTokenContains(r.Header.Values("Connection"), "upgrade") {
+		writeError(w, http.StatusBadRequest, "missing Connection: Upgrade header")
+		return errors.New("missing Connection: Upgrade header")
 	}
 	if strings.TrimSpace(r.Header.Get("Sec-WebSocket-Version")) != "13" {
 		h.versionRejected.Add(1)
-		http.Error(w, "unsupported websocket version", http.StatusUpgradeRequired)
+		writeError(w, http.StatusUpgradeRequired, "unsupported websocket version")
 		return errors.New("missing or unsupported Sec-WebSocket-Version")
 	}
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 		u, err := url.Parse(origin)
 		if err != nil || !strings.EqualFold(u.Host, r.Host) {
 			h.originRejected.Add(1)
-			http.Error(w, "cross-origin websocket rejected", http.StatusForbidden)
+			writeError(w, http.StatusForbidden, "cross-origin websocket rejected")
 			return errors.New("cross-origin websocket rejected")
 		}
 	}
 
 	key := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key"))
 	if key == "" {
+		writeError(w, http.StatusBadRequest, "missing Sec-WebSocket-Key")
 		return errors.New("missing Sec-WebSocket-Key")
+	}
+	if decoded, err := base64.StdEncoding.DecodeString(key); err != nil || len(decoded) != 16 {
+		writeError(w, http.StatusBadRequest, "invalid Sec-WebSocket-Key")
+		return errors.New("invalid Sec-WebSocket-Key")
 	}
 
 	hj, ok := w.(http.Hijacker)
@@ -217,6 +336,8 @@ func (h *WSHub) HandleUpgrade(w http.ResponseWriter, r *http.Request) error {
 		conn:      conn,
 		bufr:      rw.Reader,
 		bufw:      rw.Writer,
+		send:      make(chan []byte, wsSendQueueDepth),
+		done:      make(chan struct{}),
 		createdAt: time.Now(),
 	}
 
@@ -242,29 +363,88 @@ func (h *WSHub) HandleUpgrade(w http.ResponseWriter, r *http.Request) error {
 	h.mu.Unlock()
 
 	if evicted != nil {
-		_ = evicted.writeCloseFrame(wsCloseTryAgainLater, "try again later")
-		_ = evicted.conn.Close()
+		evicted.shutdown(wsCloseTryAgainLater, "try again later")
 	}
 
+	go client.writePump()
 	go h.readPump(client)
 	return nil
+}
+
+// headerTokenContains reports whether a comma-separated header token list
+// contains value, case-insensitively.
+func headerTokenContains(values []string, value string) bool {
+	for _, v := range values {
+		for _, token := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), value) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// frameBudget is a token bucket enforcing a maximum inbound frame rate.
+type frameBudget struct {
+	tokens float64
+	last   time.Time
+	rate   float64
+	burst  float64
+}
+
+func newFrameBudget(rate, burst int, now time.Time) *frameBudget {
+	return &frameBudget{tokens: float64(burst), last: now, rate: float64(rate), burst: float64(burst)}
+}
+
+func (b *frameBudget) allow(now time.Time) bool {
+	if elapsed := now.Sub(b.last).Seconds(); elapsed > 0 {
+		b.tokens += elapsed * b.rate
+		if b.tokens > b.burst {
+			b.tokens = b.burst
+		}
+		b.last = now
+	}
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
 }
 
 func (h *WSHub) readPump(c *wsClient) {
 	defer func() {
 		h.removeClient(c)
-		_ = c.conn.Close()
+		c.shutdown(wsCloseGoingAway, "")
 	}()
+
+	_ = c.conn.SetReadDeadline(time.Now().Add(wsReadTimeout))
+	budget := newFrameBudget(wsFrameRatePerSec, wsFrameBurst, time.Now())
+	fragmented := false
 
 	for {
 		var header [2]byte
 		if _, err := io.ReadFull(c.bufr, header[:]); err != nil {
 			return
 		}
+		if !budget.allow(time.Now()) {
+			c.shutdown(wsClosePolicyViolation, "frame rate exceeded")
+			return
+		}
 
+		fin := header[0]&0x80 != 0
 		opcode := header[0] & 0x0f
 		masked := header[1]&0x80 != 0
 		length := int64(header[1] & 0x7f)
+
+		if header[0]&0x70 != 0 {
+			c.shutdown(wsCloseProtocolError, "nonzero RSV")
+			return
+		}
+		// RFC 6455 5.1: every client-to-server frame must be masked.
+		if !masked {
+			c.shutdown(wsCloseProtocolError, "client frames must be masked")
+			return
+		}
 
 		switch length {
 		case 126:
@@ -280,22 +460,56 @@ func (h *WSHub) readPump(c *wsClient) {
 			}
 			raw := binary.BigEndian.Uint64(ext[:])
 			if raw > maxWSFrameBytes {
-				_ = c.writeCloseFrame(1009, "frame too large")
+				c.shutdown(wsCloseTooBig, "frame too large")
 				return
 			}
 			length = int64(raw)
 		}
 
 		if length < 0 || length > maxWSFrameBytes {
-			_ = c.writeCloseFrame(1009, "frame too large")
+			c.shutdown(wsCloseTooBig, "frame too large")
 			return
 		}
 
-		var mask [4]byte
-		if masked {
-			if _, err := io.ReadFull(c.bufr, mask[:]); err != nil {
+		isControl := opcode >= 0x8
+		if isControl {
+			// RFC 6455 5.5: control frames are never fragmented and carry
+			// at most 125 bytes.
+			if !fin || length > 125 {
+				c.shutdown(wsCloseProtocolError, "invalid control frame")
 				return
 			}
+			switch opcode {
+			case 0x8, 0x9, 0xA:
+			default:
+				c.shutdown(wsCloseProtocolError, "unknown control opcode")
+				return
+			}
+		} else {
+			switch opcode {
+			case 0x0: // continuation
+				if !fragmented {
+					c.shutdown(wsCloseProtocolError, "unexpected continuation frame")
+					return
+				}
+				if fin {
+					fragmented = false
+				}
+			case 0x1, 0x2: // text / binary
+				if fragmented {
+					c.shutdown(wsCloseProtocolError, "new data frame during fragmented message")
+					return
+				}
+				fragmented = !fin
+			default:
+				c.shutdown(wsCloseProtocolError, "unknown data opcode")
+				return
+			}
+		}
+
+		var mask [4]byte
+		if _, err := io.ReadFull(c.bufr, mask[:]); err != nil {
+			return
 		}
 
 		payloadBuf := wsFramePool.Get().(*[]byte)
@@ -305,8 +519,6 @@ func (h *WSHub) readPump(c *wsClient) {
 				wsFramePool.Put(payloadBuf)
 				return
 			}
-		}
-		if masked {
 			for i := range payload {
 				payload[i] ^= mask[i%4]
 			}
@@ -314,17 +526,54 @@ func (h *WSHub) readPump(c *wsClient) {
 
 		switch opcode {
 		case 0x8: // close
-			_ = c.writeCloseFrame(1000, "")
+			// code 0 means the peer sent no status code: echo an empty close
+			// frame instead of inventing 1000 (RFC 6455 5.5.1).
+			var code uint16
+			if len(payload) == 1 {
+				wsFramePool.Put(payloadBuf)
+				c.shutdown(wsCloseProtocolError, "invalid close payload")
+				return
+			}
+			if len(payload) >= 2 {
+				code = binary.BigEndian.Uint16(payload[:2])
+				if !validCloseCode(code) {
+					wsFramePool.Put(payloadBuf)
+					c.shutdown(wsCloseProtocolError, "invalid close code")
+					return
+				}
+				if !utf8.Valid(payload[2:]) {
+					wsFramePool.Put(payloadBuf)
+					c.shutdown(wsCloseProtocolError, "invalid close reason")
+					return
+				}
+			}
 			wsFramePool.Put(payloadBuf)
+			c.shutdown(code, "")
 			return
 		case 0x9: // ping
 			_ = c.writePongFrame(payload)
-		case 0xA: // pong: ignore
-		case 0x1, 0x2: // telemetry clients send no data; discard
-		default:
-			// Ignore unknown opcodes.
+		case 0xA: // pong
+		case 0x1, 0x2, 0x0: // telemetry clients send no data; discard
 		}
 		wsFramePool.Put(payloadBuf)
+
+		_ = c.conn.SetReadDeadline(time.Now().Add(wsReadTimeout))
+	}
+}
+
+// validCloseCode reports whether code is a close status a peer may send.
+// 1012-1014 are registered (service restart / try again later / bad gateway)
+// and the hub itself sends 1013 when it evicts a client.
+func validCloseCode(code uint16) bool {
+	switch {
+	case code >= 1000 && code <= 1003:
+		return true
+	case code >= 1007 && code <= 1014:
+		return true
+	case code >= 3000 && code <= 4999:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -334,9 +583,16 @@ func (h *WSHub) removeClient(c *wsClient) {
 	h.mu.Unlock()
 }
 
-// Broadcast sends a JSON payload frame to all active WebSocket clients.
-// Any client with a broken pipe or write error is disconnected immediately.
+// Broadcast sends a JSON payload frame to all active WebSocket clients without
+// blocking on any socket. A client whose send queue is full is evicted.
 func (h *WSHub) Broadcast(payload []byte) {
+	if len(payload) > maxWSQueuedPayloadBytes {
+		// Never queue an oversized payload; telemetry is far below this cap.
+		// Count the drop so a silent bound cannot hide a producer bug.
+		h.oversizedDropped.Add(1)
+		return
+	}
+
 	h.mu.RLock()
 	clients := make([]*wsClient, 0, len(h.clients))
 	for c := range h.clients {
@@ -345,9 +601,10 @@ func (h *WSHub) Broadcast(payload []byte) {
 	h.mu.RUnlock()
 
 	for _, c := range clients {
-		if err := c.writeTextFrame(payload); err != nil {
+		if !c.enqueue(payload) {
 			h.removeClient(c)
-			_ = c.conn.Close()
+			h.evicted.Add(1)
+			c.shutdown(wsCloseTryAgainLater, "slow client")
 		}
 	}
 }
@@ -371,7 +628,6 @@ func (h *WSHub) Close() {
 	h.mu.Unlock()
 
 	for _, c := range clients {
-		_ = c.writeCloseFrame(1001, "server shutting down")
-		_ = c.conn.Close()
+		c.shutdown(wsCloseGoingAway, "server shutting down")
 	}
 }

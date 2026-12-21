@@ -584,7 +584,7 @@
       if (res.ok) {
         const lines = await res.json();
         if (lines && lines.length > 0 && elLogContent) {
-          elLogContent.textContent = lines.map((l) => l.formatted || `[${l.level}] ${l.message}`).join('\n');
+          elLogContent.textContent = lines.map((l) => l.formatted).join('\n');
           if (elLogViewer) elLogViewer.scrollTop = elLogViewer.scrollHeight;
         } else if (elLogContent) {
           elLogContent.textContent = 'No event logs recorded yet.';

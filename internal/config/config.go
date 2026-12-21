@@ -1,14 +1,19 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -62,6 +67,9 @@ type ConnectionLimitsConfig struct {
 	MaxSessionKBps            int `yaml:"max_session_kbps"`
 	Mode2HandshakeTimeoutSec  int `yaml:"mode2_handshake_timeout_sec"`
 	Mode2ViewerWaitTimeoutSec int `yaml:"mode2_viewer_wait_timeout_sec"`
+	// Mode2ServerWaitTimeoutSec expires idle pending Mode 2 reverse servers
+	// occupying pool slots (plan A12). Valid range 1-300, default 30.
+	Mode2ServerWaitTimeoutSec int `yaml:"mode2_server_wait_timeout_sec"`
 	HalfCloseTimeoutSec       int `yaml:"half_close_timeout_sec"`
 
 	// Hard admission caps. These are deliberately configurable but bounded:
@@ -71,6 +79,10 @@ type ConnectionLimitsConfig struct {
 	MaxSessionsPerDevice int `yaml:"max_sessions_per_device"`
 	MaxPendingHandshakes int `yaml:"max_pending_handshakes"`
 	MaxWSClients         int `yaml:"max_ws_clients"`
+	// MaxDevices bounds the registered device count (plan A4). Device strings
+	// are re-broadcast at 1 Hz and copied into probe maps and logs, so an
+	// unbounded list undermines the RAM contract. Default 64, ceiling 256.
+	MaxDevices int `yaml:"max_devices"`
 }
 
 // LoggingConfig manages log file settings and in-memory ring buffer capacity.
@@ -82,6 +94,17 @@ type LoggingConfig struct {
 	MaxBackups          int    `yaml:"max_backups"`
 	InMemoryBufferLines int    `yaml:"in_memory_buffer_lines"`
 }
+
+// maxInMemoryBufferLines is the hard ceiling for the RAM log ring (plan §4.4):
+// 512 entries x 2 KiB per entry keeps the ring at ~1 MiB including struct
+// headers. Config values above it are clamped, not rejected.
+const maxInMemoryBufferLines = 512
+
+// warnWriter is the destination for operator warnings emitted during Load
+// (finding R-03). Production writes to os.Stderr; tests substitute a buffer.
+// The config package deliberately has no logger dependency, so this stays a
+// plain one-line stderr write.
+var warnWriter io.Writer = os.Stderr
 
 // TelemetryConfig manages broadcast and target probing intervals.
 type TelemetryConfig struct {
@@ -101,6 +124,20 @@ type DeviceConfig struct {
 	Enabled       bool   `yaml:"enabled" json:"enabled"`
 }
 
+// Device string bounds (plan §4.4). Device names and hosts are re-broadcast
+// at 1 Hz over WebSocket and copied into probe maps and logs, so they must
+// stay bounded to protect the <35MB RAM contract.
+const (
+	maxDeviceIDLen   = 64
+	maxDeviceNameLen = 128
+	maxDeviceHostLen = 255
+)
+
+// deviceIDPattern is the URL-safe slug format for device IDs: they are used
+// in /api/v1/devices/{id} routes, so uppercase, slashes and leading
+// separators are rejected (finding F11).
+var deviceIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+
 // Config is the root application configuration structure.
 type Config struct {
 	mu               sync.RWMutex
@@ -114,6 +151,31 @@ type Config struct {
 	Logging          LoggingConfig          `yaml:"logging"`
 	Telemetry        TelemetryConfig        `yaml:"telemetry"`
 	Devices          []DeviceConfig         `yaml:"devices"`
+}
+
+// RuntimeSettings is an immutable value snapshot of the hot-reloadable
+// runtime values. Readers must use this snapshot instead of reading Config
+// fields directly: ApplyReload mutates those fields under c.mu, so unlocked
+// reads race with SIGHUP reloads (finding F02).
+type RuntimeSettings struct {
+	Limits       ConnectionLimitsConfig
+	PingInterval time.Duration
+	BandwidthOn  bool
+	ProbesOn     bool
+}
+
+// Runtime returns a consistent value snapshot of the hot-reloadable settings
+// under the read lock. Call sites must read only from this snapshot, never
+// from the Config directly, while traffic is live.
+func (c *Config) Runtime() RuntimeSettings {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return RuntimeSettings{
+		Limits:       c.ConnectionLimits,
+		PingInterval: time.Duration(c.Telemetry.TargetPingIntervalSec) * time.Second,
+		BandwidthOn:  c.Features.BandwidthMeteringEnabled,
+		ProbesOn:     c.Features.LatencyProbesEnabled,
+	}
 }
 
 // ErrPersistence marks a failure to write configuration to disk. Handlers map
@@ -169,11 +231,13 @@ func DefaultConfig() *Config {
 			MaxSessionKBps:            0,
 			Mode2HandshakeTimeoutSec:  5,
 			Mode2ViewerWaitTimeoutSec: 10,
+			Mode2ServerWaitTimeoutSec: 30,
 			HalfCloseTimeoutSec:       5,
 			MaxTotalSessions:          32,
 			MaxSessionsPerDevice:      8,
 			MaxPendingHandshakes:      64,
 			MaxWSClients:              8,
+			MaxDevices:                64,
 		},
 		Logging: LoggingConfig{
 			DiskLogging:         false,
@@ -200,8 +264,17 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("read config file: %w", err)
 	}
 
-	if err := yaml.Unmarshal(data, cfg); err != nil {
-		return nil, fmt.Errorf("parse config yaml: %w", err)
+	if err := decodeConfigStrict(path, data, cfg); err != nil {
+		return nil, err
+	}
+
+	// Operator-visible warning (finding R-03): Validate clamps values above
+	// the hard ceiling silently. Surface the clamp once at load time so the
+	// operator knows the configured value was not honored.
+	if cfg.Logging.InMemoryBufferLines > maxInMemoryBufferLines {
+		fmt.Fprintf(warnWriter,
+			"warning: logging.in_memory_buffer_lines %d exceeds the hard ceiling %d; clamped to %d\n",
+			cfg.Logging.InMemoryBufferLines, maxInMemoryBufferLines, maxInMemoryBufferLines)
 	}
 
 	// Resolve standalone targets file path. The documented location is
@@ -229,6 +302,22 @@ func Load(path string) (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// decodeConfigStrict decodes config YAML with unknown-field rejection
+// (finding F12): a typo such as "device:" instead of "devices:" must fail
+// loudly instead of silently yielding zero targets. The error carries the
+// file path; the YAML decoder contributes the line number.
+func decodeConfigStrict(path string, data []byte, cfg *Config) error {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(cfg); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil // empty file: keep the defaults
+		}
+		return fmt.Errorf("parse config yaml %s: %w", path, err)
+	}
+	return nil
 }
 
 // Validate ensures all configuration values are semantically correct and consistent.
@@ -304,11 +393,20 @@ func (c *Config) validateLocked() error {
 			}
 			c.AccessControl.allowedNets = append(c.AccessControl.allowedNets, ipNet)
 		}
+		// Fail closed (finding F04): an enabled ACL with zero valid CIDRs
+		// must never degrade to allow-all. Startup logs this error.
+		if len(c.AccessControl.allowedNets) == 0 {
+			return errors.New("access_control.enabled is true but no valid allowed_subnets are configured; refusing to run with a fail-open ACL")
+		}
 	}
 
 	// Logging validation
 	if c.Logging.InMemoryBufferLines <= 0 {
 		c.Logging.InMemoryBufferLines = 500
+	}
+	// Hard ceiling (plan §4.4): values above 512 are clamped, not rejected.
+	if c.Logging.InMemoryBufferLines > maxInMemoryBufferLines {
+		c.Logging.InMemoryBufferLines = maxInMemoryBufferLines
 	}
 
 	// Connection limits defaults
@@ -327,6 +425,11 @@ func (c *Config) validateLocked() error {
 	if c.ConnectionLimits.Mode2ViewerWaitTimeoutSec <= 0 {
 		c.ConnectionLimits.Mode2ViewerWaitTimeoutSec = 10
 	}
+	if c.ConnectionLimits.Mode2ServerWaitTimeoutSec <= 0 {
+		c.ConnectionLimits.Mode2ServerWaitTimeoutSec = 30
+	} else if c.ConnectionLimits.Mode2ServerWaitTimeoutSec > 300 {
+		return fmt.Errorf("invalid mode2_server_wait_timeout_sec: %d (valid range 1-300)", c.ConnectionLimits.Mode2ServerWaitTimeoutSec)
+	}
 	if c.ConnectionLimits.HalfCloseTimeoutSec <= 0 {
 		c.ConnectionLimits.HalfCloseTimeoutSec = 5
 	}
@@ -344,6 +447,9 @@ func (c *Config) validateLocked() error {
 	if c.ConnectionLimits.MaxWSClients, limitErr = boundedLimit("max_ws_clients", c.ConnectionLimits.MaxWSClients, 8, 64); limitErr != nil {
 		return limitErr
 	}
+	if c.ConnectionLimits.MaxDevices, limitErr = boundedLimit("max_devices", c.ConnectionLimits.MaxDevices, 64, 256); limitErr != nil {
+		return limitErr
+	}
 
 	// Telemetry defaults
 	if c.Telemetry.BroadcastIntervalSec <= 0 {
@@ -354,6 +460,9 @@ func (c *Config) validateLocked() error {
 	}
 
 	// Device validation and uniqueness checks
+	if len(c.Devices) > c.ConnectionLimits.MaxDevices {
+		return fmt.Errorf("device count %d exceeds max_devices %d", len(c.Devices), c.ConnectionLimits.MaxDevices)
+	}
 	seenIDs := make(map[string]bool)
 	seenVirtualPorts := make(map[int]string)
 	seenMode2IDs := make(map[int]string)
@@ -362,18 +471,44 @@ func (c *Config) validateLocked() error {
 		if strings.TrimSpace(dev.ID) == "" {
 			return fmt.Errorf("device at index %d has empty id", i)
 		}
+		if !deviceIDPattern.MatchString(dev.ID) {
+			return fmt.Errorf("device at index %d has invalid id %q: expected a lowercase slug matching %s (max %d chars)", i, dev.ID, deviceIDPattern.String(), maxDeviceIDLen)
+		}
 		if seenIDs[dev.ID] {
 			return fmt.Errorf("duplicate device id: %q", dev.ID)
 		}
 		seenIDs[dev.ID] = true
 
+		// R-05: display names are required, not just browser-enforced. An
+		// empty or whitespace-only name is rejected here so the config load,
+		// SIGHUP reload, and device API all refuse it; there is no fallback
+		// to the device ID.
+		if strings.TrimSpace(dev.Name) == "" {
+			return fmt.Errorf("device %q has empty name", dev.ID)
+		}
+		if utf8.RuneCountInString(dev.Name) > maxDeviceNameLen {
+			return fmt.Errorf("device %q has a name longer than %d characters", dev.ID, maxDeviceNameLen)
+		}
+
 		isMode2ReverseOnly := dev.Mode2ID > 0 && dev.VirtualPort == 0
+		host := strings.TrimSpace(dev.Host)
 		if !isMode2ReverseOnly {
-			if strings.TrimSpace(dev.Host) == "" {
+			if host == "" {
 				return fmt.Errorf("device %q has empty host", dev.ID)
 			}
 			if dev.Port <= 0 || dev.Port > 65535 {
 				return fmt.Errorf("device %q has invalid target port: %d", dev.ID, dev.Port)
+			}
+		}
+		if host != "" {
+			if len(host) > maxDeviceHostLen {
+				return fmt.Errorf("device %q has a host longer than %d characters", dev.ID, maxDeviceHostLen)
+			}
+			if strings.Contains(host, "://") {
+				return fmt.Errorf("device %q has host %q with a URL scheme; use a bare hostname or IP", dev.ID, host)
+			}
+			if strings.ContainsAny(host, " \t\r\n") {
+				return fmt.Errorf("device %q has host %q containing whitespace", dev.ID, host)
 			}
 		}
 
@@ -427,8 +562,14 @@ func (c *Config) IsIPAllowed(ip net.IP) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	if !c.AccessControl.Enabled || len(c.AccessControl.allowedNets) == 0 {
+	if !c.AccessControl.Enabled {
 		return true
+	}
+	if len(c.AccessControl.allowedNets) == 0 {
+		// Fail closed (finding F04): an enabled ACL without valid parsed
+		// nets denies everything instead of silently allowing all. Validate
+		// rejects such configs at load; this is the runtime backstop.
+		return false
 	}
 	if ip == nil {
 		return false

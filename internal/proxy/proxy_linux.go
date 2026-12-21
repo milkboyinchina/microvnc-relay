@@ -3,8 +3,11 @@
 package proxy
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"net"
+	"os"
 	"time"
 	"unsafe"
 
@@ -87,20 +90,30 @@ func spliceMetered(
 		var n int64
 		var spliceErr error
 		readErr := srcRaw.Read(func(fd uintptr) bool {
-			n, spliceErr = spliceRaw(
-				int(fd), nil,
-				pipeW, nil,
-				spliceChunkSize,
-				unix.SPLICE_F_MOVE|unix.SPLICE_F_NONBLOCK,
-			)
-			if spliceErr == unix.EAGAIN {
-				return false
+			for {
+				n, spliceErr = spliceRaw(
+					int(fd), nil,
+					pipeW, nil,
+					spliceChunkSize,
+					unix.SPLICE_F_MOVE|unix.SPLICE_F_NONBLOCK,
+				)
+				switch spliceErr {
+				case nil:
+					return true
+				case unix.EAGAIN:
+					return false // wait for readability, then retry
+				case unix.EINTR:
+					continue // signal interrupted the syscall; retry
+				default:
+					return true
+				}
 			}
-			return true
 		})
 		if readErr != nil {
 			_ = src.SetReadDeadline(time.Time{})
-			return true, total, readErr
+			// EOF and an already-closed socket are graceful; everything else
+			// is fatal for this direction.
+			return true, total, spliceStreamError("splice read", readErr)
 		}
 		if spliceErr != nil {
 			if !engaged && (spliceErr == unix.EINVAL || spliceErr == unix.ENOSYS) {
@@ -109,10 +122,10 @@ func spliceMetered(
 				spliceFallbacks.Add(1)
 				return false, 0, nil
 			}
-			return true, total, spliceErr
+			return true, total, spliceStreamError("splice", spliceErr)
 		}
 		if n == 0 {
-			// EOF.
+			// EOF: the peer finished sending; let ForwardStream half-close.
 			return true, total, nil
 		}
 
@@ -123,22 +136,30 @@ func spliceMetered(
 			var m int64
 			var writeErr error
 			writeCallErr := dstRaw.Write(func(fd uintptr) bool {
-				m, writeErr = spliceRaw(
-					pipeR, nil,
-					int(fd), nil,
-					int(remaining),
-					unix.SPLICE_F_MOVE|unix.SPLICE_F_NONBLOCK,
-				)
-				if writeErr == unix.EAGAIN {
-					return false
+				for {
+					m, writeErr = spliceRaw(
+						pipeR, nil,
+						int(fd), nil,
+						int(remaining),
+						unix.SPLICE_F_MOVE|unix.SPLICE_F_NONBLOCK,
+					)
+					switch writeErr {
+					case nil:
+						return true
+					case unix.EAGAIN:
+						return false // wait for writability, then retry
+					case unix.EINTR:
+						continue // signal interrupted the syscall; retry
+					default:
+						return true
+					}
 				}
-				return true
 			})
 			if writeCallErr != nil {
-				return true, total, writeCallErr
+				return true, total, spliceStreamError("splice write", writeCallErr)
 			}
 			if writeErr != nil {
-				return true, total, writeErr
+				return true, total, spliceStreamError("splice", writeErr)
 			}
 			if m == 0 {
 				return true, total, io.ErrUnexpectedEOF
@@ -151,4 +172,14 @@ func spliceMetered(
 			}
 		}
 	}
+}
+
+// spliceStreamError labels fatal splice failures while leaving EOF and
+// closed-socket errors untouched so ForwardStream treats them as graceful
+// half-close conditions.
+func spliceStreamError(op string, err error) error {
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrClosed) {
+		return err
+	}
+	return fmt.Errorf("%s: %w", op, err)
 }

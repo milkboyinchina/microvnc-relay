@@ -3,9 +3,11 @@ package web
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -80,7 +82,13 @@ func (a *APIHandler) RegisterRoutes(mux *http.ServeMux) {
 	}
 
 	mux.Handle("/api/v1/devices", wrap(a.handleDevices))
-	mux.Handle("/api/v1/devices/", wrap(a.handleDeviceByID))
+	// Method/path patterns make {id} exactly one URL-safe segment; anything
+	// else under /devices/ falls through to the JSON fallback below instead of
+	// being treated as a device ID (or served as a static asset).
+	mux.Handle("PUT /api/v1/devices/{id}", wrap(a.handleDeviceUpdate))
+	mux.Handle("DELETE /api/v1/devices/{id}", wrap(a.handleDeviceDelete))
+	mux.Handle("POST /api/v1/devices/{id}/test", wrap(a.handleDeviceTest))
+	mux.Handle("/api/v1/devices/", wrap(a.handleDeviceRouteFallback))
 	mux.Handle("/api/v1/sessions", wrap(a.handleSessions))
 	mux.Handle("/api/v1/sessions/", wrap(a.handleSessionByID))
 	mux.Handle("/api/v1/metrics", wrap(a.handleMetrics))
@@ -96,7 +104,7 @@ const (
 
 func (a *APIHandler) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		methodNotAllowed(w, "GET")
 		return
 	}
 
@@ -114,7 +122,7 @@ func (a *APIHandler) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 
 func (a *APIHandler) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		methodNotAllowed(w, "POST")
 		return
 	}
 
@@ -196,7 +204,7 @@ func (a *APIHandler) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 
 func (a *APIHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		methodNotAllowed(w, "POST")
 		return
 	}
 
@@ -284,7 +292,7 @@ func (a *APIHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 func (a *APIHandler) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		methodNotAllowed(w, "POST")
 		return
 	}
 
@@ -318,11 +326,17 @@ func (a *APIHandler) handleDevices(w http.ResponseWriter, r *http.Request) {
 		}
 
 		before := a.cfg.GetDevices()
+		maxDevices := a.cfg.Runtime().Limits.MaxDevices
 		err := a.cfg.ApplyDeviceTransaction(func(devices []config.DeviceConfig) ([]config.DeviceConfig, error) {
 			for _, existing := range devices {
 				if existing.ID == dev.ID {
 					return nil, errDeviceExists
 				}
+			}
+			// Mirror the config validator so the API returns a precise 409
+			// instead of a generic validation error.
+			if maxDevices > 0 && len(devices) >= maxDevices {
+				return nil, fmt.Errorf("%w: max_devices=%d", errDeviceLimit, maxDevices)
 			}
 			return append(devices, dev), nil
 		})
@@ -333,16 +347,18 @@ func (a *APIHandler) handleDevices(w http.ResponseWriter, r *http.Request) {
 		}
 
 		reloadErr := a.reloadMode1()
+		if reloadErr != nil {
+			// Keep internal listener details in the log: the client only sees
+			// the per-device bind errors published by the Mode 1 manager.
+			slog.Error("failed to reload Mode 1 listeners after device add", "device_id", dev.ID, "err", reloadErr)
+		}
 		if a.pinger != nil {
 			a.pinger.TriggerSweep()
 		}
 
 		bindErrs := a.getBindErrors()
 		devBindErr := bindErrs[dev.ID]
-		if devBindErr == "" && reloadErr != nil {
-			devBindErr = reloadErr.Error()
-		}
-		if devBindErr != "" {
+		if devBindErr != "" || reloadErr != nil {
 			if rbErr := a.rollbackDevices(before); rbErr != nil {
 				slog.Error("failed to roll back device add after activation failure", "device_id", dev.ID, "err", rbErr)
 			}
@@ -351,7 +367,7 @@ func (a *APIHandler) handleDevices(w http.ResponseWriter, r *http.Request) {
 				"error":       "device activation failed; change rolled back",
 				"device":      dev,
 				"bind_error":  devBindErr,
-				"bind_errors": a.getBindErrors(),
+				"bind_errors": bindErrs,
 			})
 			return
 		}
@@ -364,154 +380,182 @@ func (a *APIHandler) handleDevices(w http.ResponseWriter, r *http.Request) {
 		})
 
 	default:
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		methodNotAllowed(w, "GET", "POST")
 	}
 }
 
-func (a *APIHandler) handleDeviceByID(w http.ResponseWriter, r *http.Request) {
-	path := strings.TrimPrefix(r.URL.Path, "/api/v1/devices/")
+// deviceIDPattern accepts URL-safe device IDs: no slash, no percent escapes,
+// lowercase slug, bounded to the same 64-byte ceiling as the config validator
+// (internal/config config.deviceIDPattern).
+var deviceIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+
+func validDeviceID(id string) bool {
+	return deviceIDPattern.MatchString(id)
+}
+
+// handleDeviceRouteFallback answers unmatched methods/paths under
+// /api/v1/devices/ with a JSON error and an Allow header, never a static asset.
+func (a *APIHandler) handleDeviceRouteFallback(w http.ResponseWriter, r *http.Request) {
+	path := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/devices/"), "/")
 	parts := strings.Split(path, "/")
-	id := parts[0]
-	if id == "" {
-		writeError(w, http.StatusBadRequest, "Missing device ID")
+	switch {
+	case len(parts) == 1 && parts[0] != "":
+		w.Header().Set("Allow", "PUT, DELETE")
+		writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
+	case len(parts) == 2 && parts[1] == "test":
+		w.Header().Set("Allow", "POST")
+		writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
+	default:
+		writeError(w, http.StatusNotFound, "Not found")
+	}
+}
+
+func (a *APIHandler) handleDeviceTest(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !validDeviceID(id) {
+		writeError(w, http.StatusBadRequest, "Invalid device ID")
 		return
 	}
-
-	// Route: POST /api/v1/devices/{id}/test
-	if len(parts) == 2 && parts[1] == "test" {
-		if r.Method != http.MethodPost {
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		dev, found := a.findDevice(id)
-		if !found {
-			writeError(w, http.StatusNotFound, "Device not found")
-			return
-		}
-		if a.pinger == nil {
-			writeError(w, http.StatusBadRequest, "Latency pinger disabled")
-			return
-		}
-		status, err := a.pinger.ProbeDeviceNow(dev)
-		if err != nil {
-			switch {
-			case errors.Is(err, telemetry.ErrProbeBusy):
-				w.Header().Set("Retry-After", "1")
-				writeJSON(w, http.StatusTooManyRequests, map[string]any{
-					"error":               "Probe scheduler is busy. Retry shortly.",
-					"retry_after_seconds": 1,
-				})
-			case errors.Is(err, telemetry.ErrProbeStopped):
-				writeError(w, http.StatusServiceUnavailable, "Probe scheduler is shutting down")
-			default:
-				writeError(w, http.StatusInternalServerError, "Probe failed")
-			}
-			return
-		}
-		writeJSON(w, http.StatusOK, status)
+	dev, found := a.findDevice(id)
+	if !found {
+		writeError(w, http.StatusNotFound, "Device not found")
 		return
 	}
-
-	switch r.Method {
-	case http.MethodPut:
-		var dev config.DeviceConfig
-		r.Body = http.MaxBytesReader(w, r.Body, maxDeviceBodyBytes)
-		if err := json.NewDecoder(r.Body).Decode(&dev); err != nil {
-			writeError(w, http.StatusBadRequest, "Invalid JSON payload")
-			return
-		}
-		if dev.ID == "" {
-			dev.ID = id
-		}
-		if dev.ID != id {
-			writeError(w, http.StatusBadRequest, "device ID cannot be changed")
-			return
-		}
-
-		before := a.cfg.GetDevices()
-		err := a.cfg.ApplyDeviceTransaction(func(devices []config.DeviceConfig) ([]config.DeviceConfig, error) {
-			for i := range devices {
-				if devices[i].ID == id {
-					devices[i] = dev
-					return devices, nil
-				}
-			}
-			return nil, errDeviceNotFound
-		})
-		if err != nil {
-			slog.Error("failed to update device", "device_id", id, "err", err)
-			writeDeviceTransactionError(w, err)
-			return
-		}
-
-		reloadErr := a.reloadMode1()
-		if a.pinger != nil {
-			a.pinger.TriggerSweep()
-		}
-
-		bindErrs := a.getBindErrors()
-		devBindErr := bindErrs[dev.ID]
-		if devBindErr == "" && reloadErr != nil {
-			devBindErr = reloadErr.Error()
-		}
-		if devBindErr != "" {
-			if rbErr := a.rollbackDevices(before); rbErr != nil {
-				slog.Error("failed to roll back device update after activation failure", "device_id", dev.ID, "err", rbErr)
-			}
-			writeJSON(w, http.StatusConflict, map[string]any{
-				"ok":          false,
-				"error":       "device activation failed; change rolled back",
-				"device":      dev,
-				"bind_error":  devBindErr,
-				"bind_errors": a.getBindErrors(),
+	if a.pinger == nil {
+		writeError(w, http.StatusBadRequest, "Latency pinger disabled")
+		return
+	}
+	status, err := a.pinger.ProbeDeviceNow(dev)
+	if err != nil {
+		switch {
+		case errors.Is(err, telemetry.ErrProbeBusy):
+			w.Header().Set("Retry-After", "1")
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{
+				"error":               "Probe scheduler is busy. Retry shortly.",
+				"retry_after_seconds": 1,
 			})
-			return
+		case errors.Is(err, telemetry.ErrProbeStopped):
+			writeError(w, http.StatusServiceUnavailable, "Probe scheduler is shutting down")
+		default:
+			writeError(w, http.StatusInternalServerError, "Probe failed")
 		}
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
 
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":          true,
+func (a *APIHandler) handleDeviceUpdate(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !validDeviceID(id) {
+		writeError(w, http.StatusBadRequest, "Invalid device ID")
+		return
+	}
+
+	var dev config.DeviceConfig
+	r.Body = http.MaxBytesReader(w, r.Body, maxDeviceBodyBytes)
+	if err := json.NewDecoder(r.Body).Decode(&dev); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+	if dev.ID == "" {
+		dev.ID = id
+	}
+	if dev.ID != id {
+		writeError(w, http.StatusBadRequest, "device ID cannot be changed")
+		return
+	}
+
+	before := a.cfg.GetDevices()
+	err := a.cfg.ApplyDeviceTransaction(func(devices []config.DeviceConfig) ([]config.DeviceConfig, error) {
+		for i := range devices {
+			if devices[i].ID == id {
+				devices[i] = dev
+				return devices, nil
+			}
+		}
+		return nil, errDeviceNotFound
+	})
+	if err != nil {
+		slog.Error("failed to update device", "device_id", id, "err", err)
+		writeDeviceTransactionError(w, err)
+		return
+	}
+
+	reloadErr := a.reloadMode1()
+	if reloadErr != nil {
+		// Keep internal listener details in the log: the client only sees
+		// the per-device bind errors published by the Mode 1 manager.
+		slog.Error("failed to reload Mode 1 listeners after device update", "device_id", dev.ID, "err", reloadErr)
+	}
+	if a.pinger != nil {
+		a.pinger.TriggerSweep()
+	}
+
+	bindErrs := a.getBindErrors()
+	devBindErr := bindErrs[dev.ID]
+	if devBindErr != "" || reloadErr != nil {
+		if rbErr := a.rollbackDevices(before); rbErr != nil {
+			slog.Error("failed to roll back device update after activation failure", "device_id", dev.ID, "err", rbErr)
+		}
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"ok":          false,
+			"error":       "device activation failed; change rolled back",
 			"device":      dev,
-			"bind_error":  "",
+			"bind_error":  devBindErr,
 			"bind_errors": bindErrs,
 		})
-
-	case http.MethodDelete:
-		before := a.cfg.GetDevices()
-		err := a.cfg.ApplyDeviceTransaction(func(devices []config.DeviceConfig) ([]config.DeviceConfig, error) {
-			for i := range devices {
-				if devices[i].ID == id {
-					return append(devices[:i], devices[i+1:]...), nil
-				}
-			}
-			return nil, errDeviceNotFound
-		})
-		if err != nil {
-			slog.Error("failed to delete device", "device_id", id, "err", err)
-			writeDeviceTransactionError(w, err)
-			return
-		}
-
-		if reloadErr := a.reloadMode1(); reloadErr != nil {
-			if rbErr := a.rollbackDevices(before); rbErr != nil {
-				slog.Error("failed to roll back device delete after activation failure", "device_id", id, "err", rbErr)
-			}
-			writeError(w, http.StatusInternalServerError, "device delete activation failed; change rolled back: "+reloadErr.Error())
-			return
-		}
-		if a.pinger != nil {
-			a.pinger.TriggerSweep()
-		}
-
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-
-	default:
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
 	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"device":      dev,
+		"bind_error":  "",
+		"bind_errors": bindErrs,
+	})
+}
+
+func (a *APIHandler) handleDeviceDelete(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !validDeviceID(id) {
+		writeError(w, http.StatusBadRequest, "Invalid device ID")
+		return
+	}
+
+	before := a.cfg.GetDevices()
+	err := a.cfg.ApplyDeviceTransaction(func(devices []config.DeviceConfig) ([]config.DeviceConfig, error) {
+		for i := range devices {
+			if devices[i].ID == id {
+				return append(devices[:i], devices[i+1:]...), nil
+			}
+		}
+		return nil, errDeviceNotFound
+	})
+	if err != nil {
+		slog.Error("failed to delete device", "device_id", id, "err", err)
+		writeDeviceTransactionError(w, err)
+		return
+	}
+
+	if reloadErr := a.reloadMode1(); reloadErr != nil {
+		if rbErr := a.rollbackDevices(before); rbErr != nil {
+			slog.Error("failed to roll back device delete after activation failure", "device_id", id, "err", rbErr)
+		}
+		// Log the internal detail; never echo it to the client.
+		slog.Error("device delete activation failed", "device_id", id, "err", reloadErr)
+		writeError(w, http.StatusInternalServerError, "device delete activation failed; change rolled back")
+		return
+	}
+	if a.pinger != nil {
+		a.pinger.TriggerSweep()
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (a *APIHandler) handleSessions(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		methodNotAllowed(w, "GET")
 		return
 	}
 
@@ -530,7 +574,7 @@ func (a *APIHandler) handleSessionByID(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.Method != http.MethodDelete {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		methodNotAllowed(w, "DELETE")
 		return
 	}
 
@@ -544,7 +588,7 @@ func (a *APIHandler) handleSessionByID(w http.ResponseWriter, r *http.Request) {
 
 func (a *APIHandler) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		methodNotAllowed(w, "GET")
 		return
 	}
 
@@ -554,7 +598,7 @@ func (a *APIHandler) handleMetrics(w http.ResponseWriter, r *http.Request) {
 
 func (a *APIHandler) handleLogs(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		methodNotAllowed(w, "GET")
 		return
 	}
 
@@ -567,7 +611,7 @@ func (a *APIHandler) handleLogs(w http.ResponseWriter, r *http.Request) {
 
 func (a *APIHandler) handleResetCounters(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		methodNotAllowed(w, "POST")
 		return
 	}
 
@@ -583,7 +627,7 @@ func (a *APIHandler) handleResetCounters(w http.ResponseWriter, r *http.Request)
 
 func (a *APIHandler) handleTelemetryWS(w http.ResponseWriter, r *http.Request) {
 	if a.wsHub == nil {
-		http.Error(w, "WebSocket hub disabled", http.StatusServiceUnavailable)
+		writeError(w, http.StatusServiceUnavailable, "WebSocket hub disabled")
 		return
 	}
 
@@ -632,6 +676,7 @@ func (a *APIHandler) CollectMetrics() map[string]any {
 		metrics["ws_evictions"] = ws.Evicted
 		metrics["ws_origin_rejections"] = ws.OriginRejected
 		metrics["ws_version_rejections"] = ws.VersionRejected
+		metrics["ws_oversized_dropped"] = ws.OversizedDropped
 	}
 	if a.admission != nil {
 		metrics["admission"] = a.admission.Snapshot()
@@ -727,6 +772,7 @@ func readProcessRSSBytes() uint64 {
 var (
 	errDeviceExists   = errors.New("device ID already exists")
 	errDeviceNotFound = errors.New("device not found")
+	errDeviceLimit    = errors.New("device limit reached")
 )
 
 func writeDeviceTransactionError(w http.ResponseWriter, err error) {
@@ -737,6 +783,8 @@ func writeDeviceTransactionError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, errDeviceNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, errDeviceLimit):
+		writeError(w, http.StatusConflict, err.Error())
 	case strings.Contains(err.Error(), "collision"), strings.Contains(err.Error(), "conflict"):
 		writeError(w, http.StatusConflict, err.Error())
 	default:
@@ -744,7 +792,15 @@ func writeDeviceTransactionError(w http.ResponseWriter, err error) {
 	}
 }
 
+// methodNotAllowed writes the unified JSON 405 response with an Allow header.
+func methodNotAllowed(w http.ResponseWriter, allowed ...string) {
+	w.Header().Set("Allow", strings.Join(allowed, ", "))
+	writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
+}
+
 func writeJSON(w http.ResponseWriter, status int, data any) {
+	// API responses may carry session state or device data; never cache them.
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(data)

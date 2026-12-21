@@ -211,6 +211,51 @@ func TestAuthBcryptBusyIsRejected(t *testing.T) {
 	}
 }
 
+func TestAuthVerifyAlwaysRunsBcryptOnUserMismatch(t *testing.T) {
+	useFastBcrypt(t)
+	a, _ := newTestAuthManager(t)
+	token := setupTokenForTest(t, a)
+	if err := a.SetAdminCredentials("admin", "password123", token); err != nil {
+		t.Fatalf("SetAdminCredentials: %v", err)
+	}
+
+	// Hold the single bcrypt slot. A username mismatch must still attempt the
+	// (dummy) compare and report busy instead of returning early.
+	a.bcryptSem <- struct{}{}
+	if ok, err := a.VerifyCredentials("nobody", "password123"); ok || !errors.Is(err, ErrBcryptBusy) {
+		t.Fatalf("expected ErrBcryptBusy on username mismatch, ok=%v err=%v", ok, err)
+	}
+	<-a.bcryptSem
+
+	// With the slot free the dummy compare runs and rejects the login.
+	if ok, err := a.VerifyCredentials("nobody", "password123"); err != nil || ok {
+		t.Fatalf("expected rejection for unknown user, ok=%v err=%v", ok, err)
+	}
+}
+
+// TestDummyHashTracksStoredCost covers R-14: the timing equalizer must run at
+// the stored credential's bcrypt cost, including legacy hashes of another cost.
+func TestDummyHashTracksStoredCost(t *testing.T) {
+	stored, err := bcrypt.GenerateFromPassword([]byte("pw"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("generate stored hash: %v", err)
+	}
+
+	dummy := dummyPasswordHashFor(string(stored))
+	if dummy == nil {
+		t.Fatal("expected a non-nil dummy hash")
+	}
+	got, err := bcrypt.Cost(dummy)
+	if err != nil || got != bcrypt.MinCost {
+		t.Fatalf("dummy cost = %d, %v; want %d", got, err, bcrypt.MinCost)
+	}
+
+	// The same cost is served from the cache.
+	if again := dummyPasswordHashFor(string(stored)); string(again) != string(dummy) {
+		t.Fatal("expected the cached dummy hash for the same cost")
+	}
+}
+
 func TestAuthSessionCapEvictsOldest(t *testing.T) {
 	useFastBcrypt(t)
 	a, _ := newTestAuthManager(t)

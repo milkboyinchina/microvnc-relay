@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -26,6 +27,7 @@ var Version = "0.1.0-alpha"
 func main() {
 	var (
 		configPath  string
+		pidFile     string
 		showVersion bool
 		checkConfig bool
 		doReload    bool
@@ -33,6 +35,7 @@ func main() {
 
 	flag.StringVar(&configPath, "config", "", "Path to YAML configuration file")
 	flag.StringVar(&configPath, "c", "", "Path to YAML configuration file (shorthand)")
+	flag.StringVar(&pidFile, "pid-file", "", "PID file path used by the daemon and --reload (default: runtime or config directory)")
 	flag.BoolVar(&showVersion, "version", false, "Print version and exit")
 	flag.BoolVar(&showVersion, "v", false, "Print version and exit (shorthand)")
 	flag.BoolVar(&checkConfig, "check-config", false, "Validate configuration file and exit (0 = valid, 1 = invalid)")
@@ -46,7 +49,9 @@ func main() {
 	}
 
 	if doReload {
-		handleCLIReload()
+		// Resolve the same config path the daemon would use so --reload and
+		// the daemon agree on the config-directory PID fallback.
+		handleCLIReload(resolveConfigPath(configPath), pidFile)
 		os.Exit(0)
 	}
 
@@ -75,7 +80,7 @@ func main() {
 	defer appLogger.Close()
 	appLogger.SetAsDefault()
 
-	pidPath := writePIDFile()
+	pidPath := writePIDFile(resolvedConfig, pidFile)
 	if pidPath != "" {
 		defer os.Remove(pidPath)
 		slog.Debug("Registered process PID file", "path", pidPath, "pid", os.Getpid())
@@ -121,9 +126,11 @@ func main() {
 	if err := mode2Mgr.Start(); err != nil {
 		slog.Error("[PORT COLLISION] Failed to start Mode 2 repeater listeners", "error", err)
 		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = mode1Mgr.Stop(stopCtx)
+		runShutdown(stopCtx, buildShutdownSteps(shutdownOps{
+			stopMode1:       mode1Mgr.Stop,
+			stopMeterTicker: func() { close(stopMeter) },
+		}))
 		cancel()
-		close(stopMeter)
 		os.Exit(1)
 	}
 
@@ -148,12 +155,14 @@ func main() {
 	)
 	if err != nil {
 		slog.Error("Failed to initialize WebUI server", "error", err)
-		pinger.Stop()
 		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = mode2Mgr.Stop(stopCtx)
-		_ = mode1Mgr.Stop(stopCtx)
+		runShutdown(stopCtx, buildShutdownSteps(shutdownOps{
+			stopPinger:      pinger.Stop,
+			stopMode2:       mode2Mgr.Stop,
+			stopMode1:       mode1Mgr.Stop,
+			stopMeterTicker: func() { close(stopMeter) },
+		}))
 		cancel()
-		close(stopMeter)
 		os.Exit(1)
 	}
 	webServer.SetBindErrorsGetter(mode1Mgr.GetBindErrors)
@@ -161,12 +170,14 @@ func main() {
 
 	if err := webServer.Start(); err != nil {
 		slog.Error("[PORT COLLISION] Failed to start WebUI server listener", "error", err)
-		pinger.Stop()
 		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = mode2Mgr.Stop(stopCtx)
-		_ = mode1Mgr.Stop(stopCtx)
+		runShutdown(stopCtx, buildShutdownSteps(shutdownOps{
+			stopPinger:      pinger.Stop,
+			stopMode2:       mode2Mgr.Stop,
+			stopMode1:       mode1Mgr.Stop,
+			stopMeterTicker: func() { close(stopMeter) },
+		}))
 		cancel()
-		close(stopMeter)
 		os.Exit(1)
 	}
 
@@ -198,7 +209,7 @@ func main() {
 			if err := mode1Mgr.Reload(cfg.GetDevices()); err != nil {
 				slog.Warn("[PORT COLLISION] One or more Mode 1 listeners failed to bind during reload", "error", err)
 			}
-			pinger.SetInterval(cfg.Telemetry.TargetPingIntervalSec)
+			pinger.SetInterval(cfg.Runtime().PingInterval)
 			pinger.TriggerSweep()
 			slog.Info("Configuration hot-reloaded successfully",
 				"devices", len(cfg.GetDevices()),
@@ -212,28 +223,103 @@ func main() {
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	_ = webServer.Stop(shutdownCtx)
-
-	// Stop admitting new sessions, then close active streams and wait for them
-	// to drain within the bounded grace period.
-	mode1Mgr.StopAccepting()
-	mode2Mgr.StopAccepting()
-	meter.BeginShutdown()
-	if remaining, err := meter.Shutdown(shutdownCtx); err != nil {
-		slog.Warn("Session shutdown incomplete", "err", err, "remaining_sessions", remaining)
-	} else {
-		slog.Info("All active sessions closed")
-	}
-	if err := mode1Mgr.Stop(shutdownCtx); err != nil {
-		slog.Warn("Mode 1 shutdown incomplete", "err", err)
-	}
-	if err := mode2Mgr.Stop(shutdownCtx); err != nil {
-		slog.Warn("Mode 2 shutdown incomplete", "err", err)
-	}
-
-	pinger.Stop()
-	close(stopMeter)
+	runShutdown(shutdownCtx, buildShutdownSteps(shutdownOps{
+		stopWeb:            webServer.Stop,
+		stopAcceptingMode1: mode1Mgr.StopAccepting,
+		stopAcceptingMode2: mode2Mgr.StopAccepting,
+		beginMeterShutdown: meter.BeginShutdown,
+		shutdownMeter:      meter.Shutdown,
+		stopMode1:          mode1Mgr.Stop,
+		stopMode2:          mode2Mgr.Stop,
+		stopPinger:         pinger.Stop,
+		stopMeterTicker:    func() { close(stopMeter) },
+	}))
 	slog.Info("Shutting down μVNC Relay gracefully.")
+}
+
+// shutdownStep is one ordered teardown action.
+type shutdownStep struct {
+	name string
+	run  func(context.Context) error
+}
+
+// shutdownOps are the teardown actions, injected so the ordering can be
+// asserted by a unit test without real listeners. Nil fields are skipped.
+type shutdownOps struct {
+	stopWeb            func(context.Context) error
+	stopAcceptingMode1 func()
+	stopAcceptingMode2 func()
+	beginMeterShutdown func()
+	shutdownMeter      func(context.Context) ([]string, error)
+	stopMode1          func(context.Context) error
+	stopMode2          func(context.Context) error
+	stopPinger         func()
+	stopMeterTicker    func()
+}
+
+// buildShutdownSteps fixes the teardown order: WebUI first, then stop
+// admitting sessions, drain active streams, stop the listener/handler groups,
+// and finally stop background workers and the meter ticker.
+func buildShutdownSteps(ops shutdownOps) []shutdownStep {
+	return []shutdownStep{
+		{name: "webui", run: ops.stopWeb},
+		{name: "mode1-stop-accepting", run: func(context.Context) error {
+			if ops.stopAcceptingMode1 != nil {
+				ops.stopAcceptingMode1()
+			}
+			return nil
+		}},
+		{name: "mode2-stop-accepting", run: func(context.Context) error {
+			if ops.stopAcceptingMode2 != nil {
+				ops.stopAcceptingMode2()
+			}
+			return nil
+		}},
+		{name: "meter-begin-shutdown", run: func(context.Context) error {
+			if ops.beginMeterShutdown != nil {
+				ops.beginMeterShutdown()
+			}
+			return nil
+		}},
+		{name: "meter-sessions", run: func(ctx context.Context) error {
+			if ops.shutdownMeter == nil {
+				return nil
+			}
+			remaining, err := ops.shutdownMeter(ctx)
+			if err != nil {
+				return fmt.Errorf("%d session(s) remaining: %w", len(remaining), err)
+			}
+			slog.Info("All active sessions closed")
+			return nil
+		}},
+		{name: "mode1-stop", run: ops.stopMode1},
+		{name: "mode2-stop", run: ops.stopMode2},
+		{name: "pinger-stop", run: func(context.Context) error {
+			if ops.stopPinger != nil {
+				ops.stopPinger()
+			}
+			return nil
+		}},
+		{name: "meter-ticker", run: func(context.Context) error {
+			if ops.stopMeterTicker != nil {
+				ops.stopMeterTicker()
+			}
+			return nil
+		}},
+	}
+}
+
+// runShutdown executes every step in order. A failing step is logged and does
+// not skip the remaining teardown.
+func runShutdown(ctx context.Context, steps []shutdownStep) {
+	for _, step := range steps {
+		if step.run == nil {
+			continue
+		}
+		if err := step.run(ctx); err != nil {
+			slog.Warn("shutdown step failed", "step", step.name, "err", err)
+		}
+	}
 }
 
 func printBanner() {
@@ -301,15 +387,10 @@ func logConfigurationSummary(cfg *config.Config) {
 	)
 }
 
-func handleCLIReload() {
-	pid, path, err := findRunningPID()
+func handleCLIReload(configPath, pidFile string) {
+	pid, path, err := findRunningPID(configPath, pidFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: μVNC Relay daemon is not running (%v)\n", err)
-		os.Exit(1)
-	}
-
-	if !isProcessAlive(pid) {
-		fmt.Fprintf(os.Stderr, "Error: μVNC Relay PID %d from %s is not active\n", pid, path)
 		os.Exit(1)
 	}
 
@@ -318,43 +399,91 @@ func handleCLIReload() {
 		os.Exit(1)
 	}
 
-	fmt.Printf("✓ Reload signal (SIGHUP) sent to μVNC Relay (PID %d). Targets reloaded successfully.\n", pid)
+	fmt.Printf("✓ Reload signal (SIGHUP) sent to μVNC Relay (PID %d, %s). Reload is asynchronous: check the daemon log for the result.\n", pid, path)
 }
 
-func findRunningPID() (int, string, error) {
+// pidFileCandidates returns PID locations in priority order. An explicit
+// -pid-file is the only candidate when set, so the daemon and --reload always
+// agree on one path. When running as root, /tmp is deliberately excluded: a
+// world-writable directory must not decide which process gets a signal.
+func pidFileCandidates(configPath, explicit string) []string {
+	if explicit != "" {
+		return []string{explicit}
+	}
 	candidates := []string{
 		"/run/microvnc-relay/microvnc-relay.pid",
 		"/run/microvnc-relay.pid",
 		"/var/run/microvnc-relay.pid",
-		"/tmp/microvnc-relay.pid",
+	}
+	if configPath != "" {
+		candidates = append(candidates, filepath.Join(filepath.Dir(configPath), "microvnc-relay.pid"))
+	}
+	if dir := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); dir != "" {
+		candidates = append(candidates, filepath.Join(dir, "microvnc-relay.pid"))
+	}
+	if !isRoot() {
+		candidates = append(candidates, filepath.Join(os.TempDir(), "microvnc-relay.pid"))
+	}
+	return candidates
+}
+
+// findRunningPID locates a live μVNC Relay PID. Symlinked or stale PID files
+// are skipped; /proc/<pid>/comm is checked before the PID is trusted.
+func findRunningPID(configPath, explicit string) (int, string, error) {
+	candidates := pidFileCandidates(configPath, explicit)
+
+	var stale []string
+	for _, p := range candidates {
+		f, err := openPIDFileForRead(p)
+		if err != nil {
+			continue
+		}
+		data, readErr := io.ReadAll(io.LimitReader(f, 64))
+		_ = f.Close()
+		if readErr != nil {
+			stale = append(stale, fmt.Sprintf("%s (unreadable: %v)", p, readErr))
+			continue
+		}
+
+		var pid int
+		if _, err := fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &pid); err != nil || pid <= 0 {
+			stale = append(stale, fmt.Sprintf("%s (invalid content)", p))
+			continue
+		}
+		if !isProcessAlive(pid) {
+			stale = append(stale, fmt.Sprintf("%s (pid %d not running)", p, pid))
+			continue
+		}
+		if err := verifyProcessName(pid); err != nil {
+			stale = append(stale, fmt.Sprintf("%s (%v)", p, err))
+			continue
+		}
+		return pid, p, nil
 	}
 
-	for _, p := range candidates {
-		data, err := os.ReadFile(p)
-		if err == nil {
-			var pid int
-			if _, err := fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &pid); err == nil && pid > 0 {
-				return pid, p, nil
-			}
-		}
+	if len(stale) > 0 {
+		return 0, "", fmt.Errorf("no live μVNC Relay process; stale: %s", strings.Join(stale, "; "))
 	}
 	return 0, "", errors.New("PID file not found")
 }
 
-func writePIDFile() string {
-	candidates := []string{
-		"/run/microvnc-relay/microvnc-relay.pid",
-		"/run/microvnc-relay.pid",
-		"/var/run/microvnc-relay.pid",
-		"/tmp/microvnc-relay.pid",
-	}
-
+// writePIDFile creates the first usable PID file with O_NOFOLLOW and 0600.
+func writePIDFile(configPath, explicit string) string {
 	pidStr := fmt.Sprintf("%d\n", os.Getpid())
-	for _, p := range candidates {
-		_ = os.MkdirAll(filepath.Dir(p), 0755)
-		if err := os.WriteFile(p, []byte(pidStr), 0644); err == nil {
+	for _, p := range pidFileCandidates(configPath, explicit) {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			continue
+		}
+		f, err := createPIDFile(p)
+		if err != nil {
+			continue
+		}
+		_, writeErr := f.WriteString(pidStr)
+		closeErr := f.Close()
+		if writeErr == nil && closeErr == nil {
 			return p
 		}
+		_ = os.Remove(p)
 	}
 	return ""
 }

@@ -1,12 +1,16 @@
 package config
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestLoadExampleConfig(t *testing.T) {
@@ -75,8 +79,8 @@ func TestValidationErrors(t *testing.T) {
 	t.Run("Duplicate Device ID", func(t *testing.T) {
 		cfg := DefaultConfig()
 		cfg.Devices = []DeviceConfig{
-			{ID: "dev1", Host: "10.0.0.1", Port: 5900},
-			{ID: "dev1", Host: "10.0.0.2", Port: 5900},
+			{ID: "dev1", Name: "Dev One", Host: "10.0.0.1", Port: 5900},
+			{ID: "dev1", Name: "Dev One Dup", Host: "10.0.0.2", Port: 5900},
 		}
 		if err := cfg.Validate(); err == nil {
 			t.Errorf("Expected error for duplicate device ID, got nil")
@@ -86,8 +90,8 @@ func TestValidationErrors(t *testing.T) {
 	t.Run("Virtual Port Conflict", func(t *testing.T) {
 		cfg := DefaultConfig()
 		cfg.Devices = []DeviceConfig{
-			{ID: "dev1", Host: "10.0.0.1", Port: 5900, VirtualPort: 5910},
-			{ID: "dev2", Host: "10.0.0.2", Port: 5900, VirtualPort: 5910},
+			{ID: "dev1", Name: "Dev One", Host: "10.0.0.1", Port: 5900, VirtualPort: 5910},
+			{ID: "dev2", Name: "Dev Two", Host: "10.0.0.2", Port: 5900, VirtualPort: 5910},
 		}
 		if err := cfg.Validate(); err == nil {
 			t.Errorf("Expected error for virtual port conflict, got nil")
@@ -97,8 +101,8 @@ func TestValidationErrors(t *testing.T) {
 	t.Run("Mode 2 ID Conflict", func(t *testing.T) {
 		cfg := DefaultConfig()
 		cfg.Devices = []DeviceConfig{
-			{ID: "dev1", Host: "10.0.0.1", Port: 5900, Mode2ID: 1234},
-			{ID: "dev2", Host: "10.0.0.2", Port: 5900, Mode2ID: 1234},
+			{ID: "dev1", Name: "Dev One", Host: "10.0.0.1", Port: 5900, Mode2ID: 1234},
+			{ID: "dev2", Name: "Dev Two", Host: "10.0.0.2", Port: 5900, Mode2ID: 1234},
 		}
 		if err := cfg.Validate(); err == nil {
 			t.Errorf("Expected error for mode2 ID conflict, got nil")
@@ -117,7 +121,7 @@ func TestValidationErrors(t *testing.T) {
 	t.Run("Virtual Port Conflicts With WebBind", func(t *testing.T) {
 		cfg := DefaultConfig() // WebBind defaults to 0.0.0.0:8080
 		cfg.Devices = []DeviceConfig{
-			{ID: "dev1", Host: "10.0.0.1", Port: 5900, VirtualPort: 8080},
+			{ID: "dev1", Name: "Dev One", Host: "10.0.0.1", Port: 5900, VirtualPort: 8080},
 		}
 		if err := cfg.Validate(); err == nil {
 			t.Errorf("Expected error for virtual_port colliding with web_bind :8080, got nil")
@@ -127,7 +131,7 @@ func TestValidationErrors(t *testing.T) {
 	t.Run("Virtual Port Conflicts With Mode2 Ports", func(t *testing.T) {
 		cfg := DefaultConfig() // Mode2ReversePort=5500, Mode2ViewerPort=5901
 		cfg.Devices = []DeviceConfig{
-			{ID: "dev1", Host: "10.0.0.1", Port: 5900, VirtualPort: 5500},
+			{ID: "dev1", Name: "Dev One", Host: "10.0.0.1", Port: 5900, VirtualPort: 5500},
 		}
 		if err := cfg.Validate(); err == nil {
 			t.Errorf("Expected error for virtual_port colliding with mode2_reverse_port :5500, got nil")
@@ -176,13 +180,13 @@ func TestDeviceCRUD(t *testing.T) {
 	cfg := DefaultConfig()
 
 	// Add device
-	dev := DeviceConfig{ID: "dev-a", Host: "192.168.1.10", Port: 5900, VirtualPort: 5915, Enabled: true}
+	dev := DeviceConfig{ID: "dev-a", Name: "Dev A", Host: "192.168.1.10", Port: 5900, VirtualPort: 5915, Enabled: true}
 	if err := cfg.AddOrUpdateDevice(dev); err != nil {
 		t.Fatalf("Add device failed: %v", err)
 	}
 
 	// Attempt to add a conflicting device on the same virtual_port -> must fail and roll back
-	conflictDev := DeviceConfig{ID: "dev-b", Host: "192.168.1.11", Port: 5900, VirtualPort: 5915, Enabled: true}
+	conflictDev := DeviceConfig{ID: "dev-b", Name: "Dev B", Host: "192.168.1.11", Port: 5900, VirtualPort: 5915, Enabled: true}
 	if err := cfg.AddOrUpdateDevice(conflictDev); err == nil {
 		t.Fatalf("Expected port collision error when adding dev-b on port 5915")
 	}
@@ -281,6 +285,7 @@ func TestApplyDeviceTransactionPersistsCandidate(t *testing.T) {
 
 	newDev := DeviceConfig{
 		ID:          "new-dev",
+		Name:        "New Dev",
 		Host:        "127.0.0.1",
 		Port:        5900,
 		VirtualPort: 5910,
@@ -315,6 +320,7 @@ func TestApplyDeviceTransactionRollsBackOnPersistFailure(t *testing.T) {
 	cfg.targetsPath = filepath.Join(blocker, "targets.yaml")
 	cfg.Devices = []DeviceConfig{{
 		ID:          "keep-me",
+		Name:        "Keep Me",
 		Host:        "127.0.0.1",
 		Port:        5900,
 		VirtualPort: 5910,
@@ -324,6 +330,7 @@ func TestApplyDeviceTransactionRollsBackOnPersistFailure(t *testing.T) {
 	err := cfg.ApplyDeviceTransaction(func(devices []DeviceConfig) ([]DeviceConfig, error) {
 		return append(devices, DeviceConfig{
 			ID:          "must-not-appear",
+			Name:        "Must Not Appear",
 			Host:        "127.0.0.1",
 			Port:        5901,
 			VirtualPort: 5911,
@@ -375,13 +382,13 @@ func TestApplyReloadAppliesAccessControl(t *testing.T) {
 func TestApplyReloadRejectsInvalidCandidateAndPreservesState(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Devices = []DeviceConfig{{
-		ID: "keep", Host: "127.0.0.1", Port: 5900, VirtualPort: 5910, Enabled: true,
+		ID: "keep", Name: "Keep", Host: "127.0.0.1", Port: 5900, VirtualPort: 5910, Enabled: true,
 	}}
 
 	invalid := DefaultConfig()
 	invalid.Devices = []DeviceConfig{
-		{ID: "a", Host: "127.0.0.1", Port: 5900, VirtualPort: 5910, Enabled: true},
-		{ID: "b", Host: "127.0.0.1", Port: 5901, VirtualPort: 5910, Enabled: true},
+		{ID: "a", Name: "A", Host: "127.0.0.1", Port: 5900, VirtualPort: 5910, Enabled: true},
+		{ID: "b", Name: "B", Host: "127.0.0.1", Port: 5901, VirtualPort: 5910, Enabled: true},
 	}
 
 	if _, err := cfg.ApplyReload(invalid); err == nil {
@@ -413,5 +420,437 @@ func TestApplyReloadWarnsOnRestartOnlyChange(t *testing.T) {
 	}
 	if cfg.Server.WebBind == "127.0.0.1:9999" {
 		t.Fatal("restart-only server setting must not be applied by reload")
+	}
+}
+
+// TestRuntimeSnapshot covers A1: Runtime() returns a value copy of the
+// hot-reloadable settings that later config changes cannot mutate.
+func TestRuntimeSnapshot(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.ConnectionLimits.MaxTotalSessions = 17
+	cfg.Telemetry.TargetPingIntervalSec = 7
+
+	rt := cfg.Runtime()
+	if rt.Limits.MaxTotalSessions != 17 {
+		t.Errorf("snapshot Limits.MaxTotalSessions = %d; want 17", rt.Limits.MaxTotalSessions)
+	}
+	if rt.PingInterval != 7*time.Second {
+		t.Errorf("snapshot PingInterval = %v; want 7s", rt.PingInterval)
+	}
+	if !rt.BandwidthOn || !rt.ProbesOn {
+		t.Errorf("snapshot feature flags = %+v; want both true from defaults", rt)
+	}
+
+	// The snapshot must be a value copy: later config changes (including an
+	// ApplyReload) must not mutate an already-taken snapshot.
+	cfg.ConnectionLimits.MaxTotalSessions = 99
+	cfg.Telemetry.TargetPingIntervalSec = 1
+	if rt.Limits.MaxTotalSessions != 17 || rt.PingInterval != 7*time.Second {
+		t.Errorf("snapshot was mutated by later config change: %+v", rt)
+	}
+}
+
+// TestRuntimeSnapshotConcurrentWithReload is the -race guard for A1: readers
+// taking Runtime() snapshots while ApplyReload swaps values must not race.
+func TestRuntimeSnapshotConcurrentWithReload(t *testing.T) {
+	cfg := DefaultConfig()
+	newCfg := DefaultConfig()
+	newCfg.ConnectionLimits.MaxTotalSessions = 64
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				rt := cfg.Runtime()
+				_ = rt.Limits.MaxTotalSessions
+				_ = rt.PingInterval
+				_ = rt.BandwidthOn
+				_ = rt.ProbesOn
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for j := 0; j < 200; j++ {
+			if _, err := cfg.ApplyReload(newCfg); err != nil {
+				t.Errorf("ApplyReload: %v", err)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+}
+
+// TestInMemoryBufferLinesClamp covers A3: the RAM ring line count is clamped
+// to 512; values <= 0 keep the 500 default.
+func TestInMemoryBufferLinesClamp(t *testing.T) {
+	tests := []struct {
+		in   int
+		want int
+	}{
+		{0, 500},     // <= 0 keeps the 500 default
+		{-5, 500},    // negative falls back to the default
+		{500, 500},   // within the ceiling
+		{512, 512},   // exactly at the ceiling
+		{513, 512},   // clamped
+		{10000, 512}, // clamped
+	}
+	for _, tc := range tests {
+		cfg := DefaultConfig()
+		cfg.Logging.InMemoryBufferLines = tc.in
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate(InMemoryBufferLines=%d): %v", tc.in, err)
+		}
+		if cfg.Logging.InMemoryBufferLines != tc.want {
+			t.Errorf("InMemoryBufferLines %d -> %d; want %d", tc.in, cfg.Logging.InMemoryBufferLines, tc.want)
+		}
+	}
+}
+
+// TestLoadWarnsOnBufferLinesClamp covers R-03: Load must emit an
+// operator-visible warning when in_memory_buffer_lines exceeds the 512
+// ceiling instead of clamping silently. The config package has no logger,
+// so the warning is a one-line write to warnWriter (os.Stderr in prod).
+func TestLoadWarnsOnBufferLinesClamp(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yaml")
+	configYAML := `
+logging:
+  in_memory_buffer_lines: 1000
+`
+	if err := os.WriteFile(configPath, []byte(configYAML), 0640); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	orig := warnWriter
+	var buf bytes.Buffer
+	warnWriter = &buf
+	defer func() { warnWriter = orig }()
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Logging.InMemoryBufferLines != maxInMemoryBufferLines {
+		t.Errorf("InMemoryBufferLines = %d; want clamped %d", cfg.Logging.InMemoryBufferLines, maxInMemoryBufferLines)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "in_memory_buffer_lines") ||
+		!strings.Contains(out, "1000") ||
+		!strings.Contains(out, "512") {
+		t.Errorf("expected a clamp warning naming the configured and ceiling values, got %q", out)
+	}
+
+	// Values within the ceiling must not warn.
+	buf.Reset()
+	inRangePath := filepath.Join(dir, "in-range.yaml")
+	if err := os.WriteFile(inRangePath, []byte("logging:\n  in_memory_buffer_lines: 500\n"), 0640); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	if _, err := Load(inRangePath); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("expected no warning for an in-range value, got %q", buf.String())
+	}
+}
+
+// TestMaxDevicesDefaultAndCeiling covers A4: max_devices defaults to 64 and
+// rejects values above the 256 ceiling.
+func TestMaxDevicesDefaultAndCeiling(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.ConnectionLimits.MaxDevices != 64 {
+		t.Fatalf("default MaxDevices = %d; want 64", cfg.ConnectionLimits.MaxDevices)
+	}
+
+	cfg.ConnectionLimits.MaxDevices = 0
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	if cfg.ConnectionLimits.MaxDevices != 64 {
+		t.Errorf("MaxDevices 0 -> %d; want default 64", cfg.ConnectionLimits.MaxDevices)
+	}
+
+	cfg.ConnectionLimits.MaxDevices = 256
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("MaxDevices=256 should be accepted: %v", err)
+	}
+
+	over := DefaultConfig()
+	over.ConnectionLimits.MaxDevices = 257
+	if err := over.Validate(); err == nil {
+		t.Error("expected MaxDevices=257 above the 256 ceiling to be rejected")
+	}
+
+	negative := DefaultConfig()
+	negative.ConnectionLimits.MaxDevices = -1
+	if err := negative.Validate(); err == nil {
+		t.Error("expected negative MaxDevices to be rejected")
+	}
+}
+
+// TestDeviceCountEnforcedAgainstMaxDevices covers A4 enforcement on the
+// load/reload/API path (all of which go through validateLocked).
+func TestDeviceCountEnforcedAgainstMaxDevices(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.ConnectionLimits.MaxDevices = 2
+	for i := 0; i < 2; i++ {
+		cfg.Devices = append(cfg.Devices, DeviceConfig{
+			ID:          fmt.Sprintf("dev-%d", i),
+			Name:        fmt.Sprintf("Dev %d", i),
+			Host:        "127.0.0.1",
+			Port:        5900,
+			VirtualPort: 5910 + i,
+			Enabled:     true,
+		})
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("2 devices with max_devices=2 should pass: %v", err)
+	}
+
+	cfg.Devices = append(cfg.Devices, DeviceConfig{
+		ID: "dev-2", Name: "Dev 2", Host: "127.0.0.1", Port: 5900, VirtualPort: 5912, Enabled: true,
+	})
+	if err := cfg.Validate(); err == nil {
+		t.Error("expected device count above max_devices to be rejected")
+	}
+}
+
+// TestDeviceIDSlugValidation covers A4/F11: device IDs must be URL-safe
+// slugs so they cannot break the /api/v1/devices/{id} route.
+func TestDeviceIDSlugValidation(t *testing.T) {
+	valid := []string{
+		"dev1", "pi-2", "a.b_c-d", "0", "z",
+		strings.Repeat("a", 64), // exactly at the length bound
+	}
+	for _, id := range valid {
+		cfg := DefaultConfig()
+		cfg.Devices = []DeviceConfig{{ID: id, Name: "Named Dev", Host: "127.0.0.1", Port: 5900}}
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("id %q should be valid: %v", id, err)
+		}
+	}
+
+	invalid := map[string]string{
+		"Dev":                   "uppercase",
+		"dev/1":                 "slash breaks the device route",
+		"-dev":                  "leading hyphen",
+		"_dev":                  "leading underscore",
+		".dev":                  "leading dot",
+		"dev 1":                 "space",
+		"dev@home":              "at sign",
+		strings.Repeat("a", 65): "one char above the length bound",
+	}
+	for id, why := range invalid {
+		cfg := DefaultConfig()
+		cfg.Devices = []DeviceConfig{{ID: id, Name: "Named Dev", Host: "127.0.0.1", Port: 5900}}
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("id %q (%s) should be rejected", id, why)
+		}
+	}
+}
+
+// TestDeviceNameAndHostBounds covers A4/F06: device strings stay bounded and
+// hosts must be bare hostname/IP values.
+func TestDeviceNameAndHostBounds(t *testing.T) {
+	tests := []struct {
+		name    string
+		dev     DeviceConfig
+		wantErr bool
+	}{
+		{"name at 128 runes", DeviceConfig{ID: "dev1", Name: strings.Repeat("n", 128), Host: "127.0.0.1", Port: 5900}, false},
+		{"name above 128 runes", DeviceConfig{ID: "dev1", Name: strings.Repeat("n", 129), Host: "127.0.0.1", Port: 5900}, true},
+		{"name counted in runes not bytes", DeviceConfig{ID: "dev1", Name: strings.Repeat("é", 128), Host: "127.0.0.1", Port: 5900}, false},
+		{"host at 255 chars", DeviceConfig{ID: "dev1", Name: "Dev One", Host: strings.Repeat("h", 255), Port: 5900}, false},
+		{"host above 255 chars", DeviceConfig{ID: "dev1", Name: "Dev One", Host: strings.Repeat("h", 256), Port: 5900}, true},
+		{"host with URL scheme", DeviceConfig{ID: "dev1", Name: "Dev One", Host: "http://10.0.0.1", Port: 5900}, true},
+		{"host with whitespace", DeviceConfig{ID: "dev1", Name: "Dev One", Host: "10.0.0.1 5900", Port: 5900}, true},
+	}
+	for _, tc := range tests {
+		cfg := DefaultConfig()
+		cfg.Devices = []DeviceConfig{tc.dev}
+		err := cfg.Validate()
+		if tc.wantErr && err == nil {
+			t.Errorf("%s: expected validation error", tc.name)
+		}
+		if !tc.wantErr && err != nil {
+			t.Errorf("%s: unexpected validation error: %v", tc.name, err)
+		}
+	}
+}
+
+// TestDeviceNameMustBeNonEmpty covers R-05: device display names are required
+// server-side, not just by the browser form's required attribute. Empty and
+// whitespace-only names are rejected by Validate with an error naming the
+// device; a non-empty name still passes.
+func TestDeviceNameMustBeNonEmpty(t *testing.T) {
+	for _, name := range []string{"", " ", "\t", " \t\n "} {
+		cfg := DefaultConfig()
+		cfg.Devices = []DeviceConfig{{ID: "dev1", Name: name, Host: "127.0.0.1", Port: 5900}}
+		err := cfg.Validate()
+		if err == nil {
+			t.Errorf("name %q should be rejected, got nil error", name)
+			continue
+		}
+		if !strings.Contains(err.Error(), "empty name") || !strings.Contains(err.Error(), "dev1") {
+			t.Errorf("name %q: expected an 'empty name' error naming dev1, got %v", name, err)
+		}
+	}
+
+	cfg := DefaultConfig()
+	cfg.Devices = []DeviceConfig{{ID: "dev1", Name: "Lab Pi", Host: "127.0.0.1", Port: 5900}}
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("non-empty name should pass: %v", err)
+	}
+}
+
+// TestACLFailClosedOnEmptySubnets covers A5/F04: an enabled ACL with zero
+// valid CIDRs must fail validation instead of degrading to allow-all.
+func TestACLFailClosedOnEmptySubnets(t *testing.T) {
+	empty := DefaultConfig()
+	empty.AccessControl.Enabled = true
+	empty.AccessControl.AllowedSubnets = nil
+	if err := empty.Validate(); err == nil {
+		t.Error("expected enabled ACL with zero CIDRs to fail validation")
+	}
+
+	blank := DefaultConfig()
+	blank.AccessControl.Enabled = true
+	blank.AccessControl.AllowedSubnets = []string{"", "   "}
+	if err := blank.Validate(); err == nil {
+		t.Error("expected enabled ACL with only blank entries to fail validation")
+	}
+
+	// Runtime backstop: even without Validate, an enabled ACL with no parsed
+	// nets must deny everything instead of allowing all.
+	raw := DefaultConfig()
+	raw.AccessControl.Enabled = true
+	if raw.IsIPAllowed(net.ParseIP("10.0.0.1")) {
+		t.Error("enabled ACL with no valid CIDRs must deny all, got allow")
+	}
+}
+
+// TestLoadStrictYAMLUnknownField covers A6/F12: unknown keys must fail with
+// file/line-aware errors instead of being silently ignored.
+func TestLoadStrictYAMLUnknownField(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yaml")
+	// "device" is a typo for "devices"; strict decoding must reject it.
+	configYAML := `
+features:
+  webui_enabled: true
+device:
+  - id: typo
+    host: 127.0.0.1
+    port: 5900
+`
+	if err := os.WriteFile(configPath, []byte(configYAML), 0640); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	_, err := Load(configPath)
+	if err == nil {
+		t.Fatal("expected unknown-field error for 'device:' typo, got nil")
+	}
+	if !strings.Contains(err.Error(), "device") {
+		t.Errorf("error should name the unknown field, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "line") {
+		t.Errorf("error should carry the line number, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), configPath) {
+		t.Errorf("error should carry the file path, got: %v", err)
+	}
+}
+
+// TestLoadStrictYAMLEmptyFile ensures an empty config file still loads with
+// defaults under strict decoding (Decode returns io.EOF, not an error).
+func TestLoadStrictYAMLEmptyFile(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(""), 0640); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("empty config should load with defaults: %v", err)
+	}
+	if cfg.ConnectionLimits.MaxDevices != 64 {
+		t.Errorf("defaults lost on empty file: %+v", cfg.ConnectionLimits)
+	}
+}
+
+// TestMode2ServerWaitTimeout covers A12: mode2_server_wait_timeout_sec
+// defaults to 30 and accepts only the 1-300 range.
+func TestMode2ServerWaitTimeout(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.ConnectionLimits.Mode2ServerWaitTimeoutSec != 30 {
+		t.Fatalf("default = %d; want 30", cfg.ConnectionLimits.Mode2ServerWaitTimeoutSec)
+	}
+
+	cfg.ConnectionLimits.Mode2ServerWaitTimeoutSec = 0
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	if cfg.ConnectionLimits.Mode2ServerWaitTimeoutSec != 30 {
+		t.Errorf("0 -> %d; want default 30", cfg.ConnectionLimits.Mode2ServerWaitTimeoutSec)
+	}
+
+	for _, v := range []int{1, 300} {
+		ok := DefaultConfig()
+		ok.ConnectionLimits.Mode2ServerWaitTimeoutSec = v
+		if err := ok.Validate(); err != nil {
+			t.Errorf("mode2_server_wait_timeout_sec=%d should be valid: %v", v, err)
+		}
+	}
+
+	for _, v := range []int{301, 1000} {
+		bad := DefaultConfig()
+		bad.ConnectionLimits.Mode2ServerWaitTimeoutSec = v
+		if err := bad.Validate(); err == nil {
+			t.Errorf("mode2_server_wait_timeout_sec=%d above 300 should be rejected", v)
+		}
+	}
+}
+
+// TestNewLimitsKeysRoundTrip ensures the new connection_limits keys decode
+// from YAML and survive a Save/Load cycle under strict decoding.
+func TestNewLimitsKeysRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yaml")
+	configYAML := `
+connection_limits:
+  max_devices: 100
+  mode2_server_wait_timeout_sec: 45
+`
+	if err := os.WriteFile(configPath, []byte(configYAML), 0640); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.ConnectionLimits.MaxDevices != 100 {
+		t.Errorf("max_devices = %d; want 100", cfg.ConnectionLimits.MaxDevices)
+	}
+	if cfg.ConnectionLimits.Mode2ServerWaitTimeoutSec != 45 {
+		t.Errorf("mode2_server_wait_timeout_sec = %d; want 45", cfg.ConnectionLimits.Mode2ServerWaitTimeoutSec)
+	}
+
+	outPath := filepath.Join(dir, "out", "config.yaml")
+	if err := cfg.Save(outPath); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	reloaded, err := Load(outPath)
+	if err != nil {
+		t.Fatalf("Load after Save: %v", err)
+	}
+	if reloaded.ConnectionLimits.MaxDevices != 100 || reloaded.ConnectionLimits.Mode2ServerWaitTimeoutSec != 45 {
+		t.Errorf("round trip lost new keys: %+v", reloaded.ConnectionLimits)
 	}
 }

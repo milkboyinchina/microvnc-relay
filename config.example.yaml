@@ -122,6 +122,11 @@ connection_limits:
   # in before being disconnected. Bounded by max_pending_handshakes.
   mode2_viewer_wait_timeout_sec: 10
 
+  # How long an idle pending Mode 2 reverse server may occupy a pool slot
+  # before expiring (default 30, valid range 1-300). Bounds the memory held
+  # by scanners that dialed in but never completed pairing.
+  mode2_server_wait_timeout_sec: 30
+
   # Idle timeout in seconds before closing inactive client sockets (0 = disabled)
   idle_timeout_sec: 0
 
@@ -141,6 +146,7 @@ connection_limits:
   max_sessions_per_device: 8      # one target cannot consume every slot
   max_pending_handshakes: 64      # accepted-but-unauthenticated sockets
   max_ws_clients: 8               # telemetry WebSocket clients (oldest evicted)
+  max_devices: 64                 # registered device count (default 64, hard max 256)
 
 # ==============================================================================
 # Logging & Storage (Flash Wear Protection)

@@ -11,9 +11,21 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/milkboyinchina/microvnc-relay/internal/config"
 	"github.com/milkboyinchina/microvnc-relay/internal/telemetry"
+)
+
+const (
+	// maxLogEntries clamps logging.in_memory_buffer_lines. Together with the
+	// per-entry cap this bounds the ring at ~1 MiB plus per-entry headers.
+	maxLogEntries = 512
+	// maxLogEntryBytes caps one stored/formatted log line. Long values are
+	// truncated so a single hostile field cannot pin memory forever.
+	maxLogEntryBytes = 2 * 1024
+	// logTruncationSuffix marks a line shortened to maxLogEntryBytes.
+	logTruncationSuffix = "...[truncated]"
 )
 
 // LogEntry represents a single structured log record stored in the in-memory ring buffer.
@@ -21,20 +33,26 @@ type LogEntry struct {
 	Timestamp int64  `json:"timestamp"`
 	Time      string `json:"time"`
 	Level     string `json:"level"`
-	Message   string `json:"message"`
 	Formatted string `json:"formatted"`
+}
+
+// logSink serializes writes to stderr and the optional disk file. It is shared
+// by every clone produced by WithAttrs/WithGroup so concurrent handlers cannot
+// interleave output or race on the rotating file state.
+type logSink struct {
+	mu     sync.Mutex
+	stderr io.Writer
+	disk   *rotatingFileWriter
 }
 
 // Logger manages structured logging to stderr, an in-memory fixed-capacity ring buffer,
 // and an optional size-rotated disk file (disabled by default to protect SD/eMMC flash).
 type Logger struct {
-	ring       *telemetry.RingBuffer[LogEntry]
-	minLevel   slog.Level
-	stderrOut  io.Writer
-	diskWriter *rotatingFileWriter
-	attrs      []slog.Attr
-	groups     []string
-	mu         sync.Mutex
+	ring     *telemetry.RingBuffer[LogEntry]
+	minLevel slog.Level
+	sink     *logSink
+	attrs    []slog.Attr
+	groups   []string
 }
 
 // New initializes a Logger from LoggingConfig and sets it as the default slog logger.
@@ -47,11 +65,20 @@ func New(cfg config.LoggingConfig, stderrOut io.Writer) (*Logger, error) {
 	if capacity <= 0 {
 		capacity = 500
 	}
+	// config.Validate clamps the same value; clamp again here so callers that
+	// construct LoggingConfig directly (tests, embedders) stay bounded.
+	if capacity > maxLogEntries {
+		// Operator-visible warning, written straight to the sink so it is not
+		// filtered by the configured log level.
+		fmt.Fprintf(stderrOut, "WARN logging.in_memory_buffer_lines=%d exceeds the %d-line cap; clamping to protect memory\n",
+			cfg.InMemoryBufferLines, maxLogEntries)
+		capacity = maxLogEntries
+	}
 
 	l := &Logger{
-		ring:      telemetry.NewRingBuffer[LogEntry](capacity),
-		minLevel:  parseLevel(cfg.LogLevel),
-		stderrOut: stderrOut,
+		ring:     telemetry.NewRingBuffer[LogEntry](capacity),
+		minLevel: parseLevel(cfg.LogLevel),
+		sink:     &logSink{stderr: stderrOut},
 	}
 
 	if cfg.DiskLogging && strings.TrimSpace(cfg.LogFile) != "" {
@@ -59,7 +86,7 @@ func New(cfg config.LoggingConfig, stderrOut io.Writer) (*Logger, error) {
 		if err != nil {
 			return nil, fmt.Errorf("init disk logger: %w", err)
 		}
-		l.diskWriter = rw
+		l.sink.disk = rw
 	}
 
 	return l, nil
@@ -99,28 +126,26 @@ func (l *Logger) Handle(_ context.Context, r slog.Record) error {
 	r.Attrs(func(a slog.Attr) bool {
 		formatAttr(&buf, l.groups, a)
 		return true
-	} )
+	})
 
-	formattedLine := buf.String()
-	buf.WriteByte('\n')
-	rawBytes := buf.Bytes()
+	formattedLine := clampLogLine(sanitizeLogText(buf.String()))
 
 	// 1. Push into fixed-size O(1) in-memory ring buffer
 	l.ring.Push(LogEntry{
 		Timestamp: ts.UnixMilli(),
 		Time:      timeStr,
 		Level:     r.Level.String(),
-		Message:   r.Message,
 		Formatted: formattedLine,
 	})
 
-	// 2. Write to stderr and optional disk file under lock
-	l.mu.Lock()
-	_, _ = l.stderrOut.Write(rawBytes)
-	if l.diskWriter != nil {
-		_, _ = l.diskWriter.Write(rawBytes)
+	// 2. Write to stderr and optional disk file through the shared sink lock
+	line := []byte(formattedLine + "\n")
+	l.sink.mu.Lock()
+	_, _ = l.sink.stderr.Write(line)
+	if l.sink.disk != nil {
+		_, _ = l.sink.disk.Write(line)
 	}
-	l.mu.Unlock()
+	l.sink.mu.Unlock()
 
 	return nil
 }
@@ -132,12 +157,11 @@ func (l *Logger) WithAttrs(attrs []slog.Attr) slog.Handler {
 	copy(clonedAttrs[len(l.attrs):], attrs)
 
 	return &Logger{
-		ring:       l.ring,
-		minLevel:   l.minLevel,
-		stderrOut:  l.stderrOut,
-		diskWriter: l.diskWriter,
-		attrs:      clonedAttrs,
-		groups:     l.groups,
+		ring:     l.ring,
+		minLevel: l.minLevel,
+		sink:     l.sink,
+		attrs:    clonedAttrs,
+		groups:   l.groups,
 	}
 }
 
@@ -151,12 +175,11 @@ func (l *Logger) WithGroup(name string) slog.Handler {
 	clonedGroups[len(l.groups)] = name
 
 	return &Logger{
-		ring:       l.ring,
-		minLevel:   l.minLevel,
-		stderrOut:  l.stderrOut,
-		diskWriter: l.diskWriter,
-		attrs:      l.attrs,
-		groups:     clonedGroups,
+		ring:     l.ring,
+		minLevel: l.minLevel,
+		sink:     l.sink,
+		attrs:    l.attrs,
+		groups:   clonedGroups,
 	}
 }
 
@@ -172,10 +195,10 @@ func (l *Logger) Reset() {
 
 // Close cleanly closes the underlying disk log file if disk logging was enabled.
 func (l *Logger) Close() error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.diskWriter != nil {
-		return l.diskWriter.Close()
+	l.sink.mu.Lock()
+	defer l.sink.mu.Unlock()
+	if l.sink.disk != nil {
+		return l.sink.disk.Close()
 	}
 	return nil
 }
@@ -193,6 +216,99 @@ func formatAttr(buf *bytes.Buffer, groups []string, a slog.Attr) {
 	buf.WriteString(a.Key)
 	buf.WriteByte('=')
 	buf.WriteString(fmt.Sprint(a.Value.Any()))
+}
+
+// clampLogLine enforces the per-entry byte ceiling without splitting UTF-8.
+func clampLogLine(s string) string {
+	if len(s) <= maxLogEntryBytes {
+		return s
+	}
+	cut := maxLogEntryBytes - len(logTruncationSuffix)
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + logTruncationSuffix
+}
+
+// sanitizeLogText removes ANSI escape sequences and control characters so a
+// hostile field value cannot inject terminal escapes into stderr/journal or
+// the in-memory ring. Tabs are preserved; C0 and C1 controls become spaces,
+// Unicode bidi controls are dropped, and invalid UTF-8 bytes are discarded.
+func sanitizeLogText(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c == 0x1b { // ESC: drop CSI, OSC and other escape sequences
+			i++
+			switch {
+			case i < len(s) && s[i] == '[': // CSI ... final byte 0x40-0x7e
+				i++
+				for i < len(s) {
+					ch := s[i]
+					i++
+					if ch >= 0x40 && ch <= 0x7e {
+						break
+					}
+				}
+			case i < len(s) && s[i] == ']': // OSC ... BEL or ST
+				i++
+				for i < len(s) {
+					if s[i] == 0x07 {
+						i++
+						break
+					}
+					if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '\\' {
+						i += 2
+						break
+					}
+					i++
+				}
+			case i < len(s):
+				i++
+			}
+			continue
+		}
+		if c < utf8.RuneSelf {
+			if (c < 0x20 && c != '\t') || c == 0x7f {
+				b.WriteByte(' ')
+			} else {
+				b.WriteByte(c)
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			// Invalid byte: never forward raw high bytes to a terminal.
+			i++
+			continue
+		}
+		if isUnsafeLogRune(r) {
+			b.WriteByte(' ')
+		} else {
+			b.WriteString(s[i : i+size])
+		}
+		i += size
+	}
+	return b.String()
+}
+
+// isUnsafeLogRune reports non-ASCII runes that can still drive a terminal or
+// visually reorder a log line: C1 controls and Unicode bidi controls.
+func isUnsafeLogRune(r rune) bool {
+	switch {
+	case r >= 0x80 && r <= 0x9f: // C1 controls
+		return true
+	case r == 0x061c, r == 0x200e, r == 0x200f: // ALM, LRM, RLM
+		return true
+	case r >= 0x202a && r <= 0x202e: // bidi embeddings and overrides
+		return true
+	case r >= 0x2066 && r <= 0x2069: // bidi isolates
+		return true
+	default:
+		return false
+	}
 }
 
 func parseLevel(lvl string) slog.Level {

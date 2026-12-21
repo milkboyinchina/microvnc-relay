@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -69,6 +70,44 @@ func waitForMode2(t *testing.T, timeout time.Duration, fn func() bool) bool {
 		time.Sleep(10 * time.Millisecond)
 	}
 	return false
+}
+
+// TestMode2PendingServerIdleExpiry proves a half-open reverse server is
+// reclaimed after mode2_server_wait_timeout_sec while a fresh one survives.
+func TestMode2PendingServerIdleExpiry(t *testing.T) {
+	m, _, _ := startTestMode2(t, func(cfg *config.Config) {
+		cfg.ConnectionLimits.Mode2ServerWaitTimeoutSec = 1
+	})
+
+	now := time.Now()
+	oldServer, oldPeer := net.Pipe()
+	defer oldPeer.Close()
+	freshServer, freshPeer := net.Pipe()
+	defer freshPeer.Close()
+
+	m.mu.Lock()
+	m.pendingServers[4242] = &pendingServer{mode2ID: 4242, conn: oldServer, connectedAt: now.Add(-2 * time.Second)}
+	m.pendingServers[4343] = &pendingServer{mode2ID: 4343, conn: freshServer, connectedAt: now}
+	m.mu.Unlock()
+
+	m.expirePendingServers(now)
+
+	m.mu.Lock()
+	_, oldStillThere := m.pendingServers[4242]
+	_, freshStillThere := m.pendingServers[4343]
+	m.mu.Unlock()
+	if oldStillThere {
+		t.Fatal("idle pending server was not expired")
+	}
+	if !freshStillThere {
+		t.Fatal("fresh pending server was wrongly expired")
+	}
+
+	// The expired socket must actually be closed (not merely left idle).
+	_ = oldPeer.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, err := oldPeer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("expected expired server connection to be closed, got %v", err)
+	}
 }
 
 func TestMode2ViewerWaitsThenPairsWithLateServer(t *testing.T) {

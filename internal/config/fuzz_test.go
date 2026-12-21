@@ -11,7 +11,7 @@ import (
 // validation.
 func FuzzConfigYAML(f *testing.F) {
 	f.Add([]byte("features:\n  webui_enabled: true\nserver:\n  web_bind: \"127.0.0.1:8080\"\n"))
-	f.Add([]byte("devices:\n  - id: x\n    host: 127.0.0.1\n    port: 5900\n    virtual_port: 5910\n    enabled: true\n"))
+	f.Add([]byte("devices:\n  - id: x\n    name: x\n    host: 127.0.0.1\n    port: 5900\n    virtual_port: 5910\n    enabled: true\n"))
 	f.Add([]byte("connection_limits:\n  max_session_kbps: -1\n"))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
@@ -26,7 +26,7 @@ func FuzzConfigYAML(f *testing.F) {
 // FuzzTargetsYAML exercises the standalone targets.yaml parser and the device
 // validation path.
 func FuzzTargetsYAML(f *testing.F) {
-	f.Add([]byte("targets:\n  - id: x\n    host: 127.0.0.1\n    port: 5900\n    virtual_port: 5910\n    enabled: true\n"))
+	f.Add([]byte("targets:\n  - id: x\n    name: x\n    host: 127.0.0.1\n    port: 5900\n    virtual_port: 5910\n    enabled: true\n"))
 	f.Add([]byte("targets:\n  - id: \"\"\n    port: -1\n"))
 	f.Add([]byte("targets: []\n"))
 

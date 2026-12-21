@@ -27,6 +27,11 @@ const (
 	// defaultMode2ViewerWaitTimeoutSec is how long a viewer waits for a reverse
 	// server to dial in before being disconnected.
 	defaultMode2ViewerWaitTimeoutSec = 10
+	// defaultMode2ServerWaitTimeoutSec is how long a reverse server may sit
+	// unmatched before its pool slot is reclaimed (plan A12).
+	defaultMode2ServerWaitTimeoutSec = 30
+	// pendingServerSweepInterval bounds how long an expired server keeps a slot.
+	pendingServerSweepInterval = 5 * time.Second
 	// maxPendingServers caps the in-memory pool of waiting reverse VNC servers.
 	maxPendingServers = 64
 	// maxPendingViewers caps the queue of viewers waiting for a reverse server.
@@ -165,11 +170,60 @@ func (m *Mode2Manager) Start() error {
 		"viewer_listen", viewLn.Addr().String(),
 	)
 
-	m.acceptWG.Add(2)
+	m.acceptWG.Add(3)
 	go m.acceptReverseLoop(revLn)
 	go m.acceptViewerLoop(viewLn)
+	go m.expirePendingLoop()
 
 	return nil
+}
+
+// expirePendingLoop reclaims reverse-server pool slots that were never matched
+// to a viewer. Without it a half-open socket can occupy one of the 64 slots
+// indefinitely (finding F31).
+func (m *Mode2Manager) expirePendingLoop() {
+	defer m.acceptWG.Done()
+	ticker := time.NewTicker(pendingServerSweepInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			m.expirePendingServers(time.Now())
+		case <-m.stopCh:
+			return
+		}
+	}
+}
+
+// serverWaitTimeout returns the configured idle lifetime of an unmatched
+// reverse server, read from the hot-reload snapshot.
+func (m *Mode2Manager) serverWaitTimeout() time.Duration {
+	secs := m.cfg.Runtime().Limits.Mode2ServerWaitTimeoutSec
+	if secs <= 0 {
+		secs = defaultMode2ServerWaitTimeoutSec
+	}
+	return time.Duration(secs) * time.Second
+}
+
+// expirePendingServers closes waiting reverse servers older than the timeout.
+func (m *Mode2Manager) expirePendingServers(now time.Time) {
+	timeout := m.serverWaitTimeout()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, ps := range m.pendingServers {
+		waited := now.Sub(ps.connectedAt)
+		if waited < timeout {
+			continue
+		}
+		_ = ps.conn.Close()
+		delete(m.pendingServers, id)
+		m.log.Info("expired idle Mode 2 reverse server",
+			"mode2_id", id,
+			"waited", waited.Round(time.Second).String(),
+			"timeout", timeout.String(),
+		)
+	}
 }
 
 func (m *Mode2Manager) acceptReverseLoop(ln net.Listener) {
@@ -232,7 +286,7 @@ func (m *Mode2Manager) acceptViewerLoop(ln net.Listener) {
 
 // handshakeTimeout returns the configured Mode 2 ID:xxxx handshake deadline.
 func (m *Mode2Manager) handshakeTimeout() time.Duration {
-	secs := m.cfg.ConnectionLimits.Mode2HandshakeTimeoutSec
+	secs := m.cfg.Runtime().Limits.Mode2HandshakeTimeoutSec
 	if secs <= 0 {
 		secs = defaultMode2HandshakeTimeoutSec
 	}
@@ -240,7 +294,7 @@ func (m *Mode2Manager) handshakeTimeout() time.Duration {
 }
 
 func (m *Mode2Manager) viewerWaitTimeout() time.Duration {
-	secs := m.cfg.ConnectionLimits.Mode2ViewerWaitTimeoutSec
+	secs := m.cfg.Runtime().Limits.Mode2ViewerWaitTimeoutSec
 	if secs <= 0 {
 		secs = defaultMode2ViewerWaitTimeoutSec
 	}
@@ -282,7 +336,8 @@ func (m *Mode2Manager) handleReverseServer(serverConn net.Conn, deadline time.Ti
 		return
 	}
 
-	ConfigureTCPConn(serverConn, m.cfg.ConnectionLimits.TCPKeepAliveSec, m.cfg.ConnectionLimits.TCPUserTimeoutSec)
+	serverLimits := m.cfg.Runtime().Limits
+	ConfigureTCPConn(serverConn, serverLimits.TCPKeepAliveSec, serverLimits.TCPUserTimeoutSec)
 
 	mode2ID, err := readMode2ID(serverConn, deadline)
 	if err != nil {
@@ -418,7 +473,8 @@ func (m *Mode2Manager) handleViewer(viewerConn net.Conn, deadline time.Time) {
 		return
 	}
 
-	ConfigureTCPConn(viewerConn, m.cfg.ConnectionLimits.TCPKeepAliveSec, m.cfg.ConnectionLimits.TCPUserTimeoutSec)
+	viewerLimits := m.cfg.Runtime().Limits
+	ConfigureTCPConn(viewerConn, viewerLimits.TCPKeepAliveSec, viewerLimits.TCPUserTimeoutSec)
 
 	_ = viewerConn.SetWriteDeadline(deadline)
 	if _, err := io.WriteString(viewerConn, mode2ViewerGreeting); err != nil {
@@ -626,12 +682,13 @@ func (m *Mode2Manager) spliceSession(serverConn, viewerConn net.Conn, mode2ID in
 		"server", serverConn.RemoteAddr().String(),
 	)
 
+	settings := m.cfg.Runtime()
 	ForwardStream(
 		viewerConn,
 		serverConn,
 		sess,
-		m.cfg.ConnectionLimits,
-		m.cfg.Features.BandwidthMeteringEnabled,
+		settings.Limits,
+		settings.BandwidthOn,
 	)
 
 	m.log.Info("Mode 2 session closed",

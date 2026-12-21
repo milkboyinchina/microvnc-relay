@@ -83,14 +83,14 @@ type AuthManager struct {
 	cfg          *config.Config
 	authFilePath string
 
-	mu            sync.RWMutex
-	state         authState
-	username      string
-	passwordHash  string
-	setupToken    string
-	sessions  map[string]sessionEntry
-	setupMu   sync.Mutex
-	bcryptSem chan struct{}
+	mu           sync.RWMutex
+	state        authState
+	username     string
+	passwordHash string
+	setupToken   string
+	sessions     map[string]sessionEntry
+	setupMu      sync.Mutex
+	bcryptSem    chan struct{}
 }
 
 // NewAuthManager initializes AuthManager and loads or detects credentials.
@@ -127,6 +127,9 @@ func (a *AuthManager) initCredentials() {
 				a.username = payload.Username
 				a.passwordHash = payload.PasswordHash
 				a.state = authStateReady
+				// Precompute the timing-equalizer hash so the first failed
+				// login does not pay for two bcrypt rounds.
+				_ = dummyPasswordHashFor(a.passwordHash)
 				slog.Info("loaded WebUI admin credentials from auth file", "path", a.authFilePath)
 				return
 			}
@@ -164,6 +167,8 @@ func (a *AuthManager) initCredentials() {
 		a.username = username
 		a.passwordHash = hash
 		a.state = authStateReady
+		// Precompute the timing-equalizer hash at the stored cost.
+		_ = dummyPasswordHashFor(a.passwordHash)
 
 		if a.authFilePath != "" {
 			if err := a.writeAuthFileExclusive(username, hash); err != nil && !errors.Is(err, ErrAlreadyConfigured) {
@@ -276,6 +281,9 @@ func (a *AuthManager) SetAdminCredentials(username, password, setupToken string)
 	a.setupToken = ""
 	a.mu.Unlock()
 
+	// Precompute the timing-equalizer hash at the new credential's cost.
+	_ = dummyPasswordHashFor(string(hash))
+
 	slog.Info("WebUI administrator credentials saved",
 		"path", a.authFilePath,
 		"reset", "stop the service, delete auth.json, start the service, and use the newly printed setup token",
@@ -336,6 +344,41 @@ func (a *AuthManager) writeAuthFileExclusive(username, passwordHash string) erro
 	return nil
 }
 
+// dummyHashCache caches throwaway bcrypt hashes per cost. Comparing against a
+// dummy hash when the username does not match keeps a failed login at one
+// bcrypt round either way, so the response time does not reveal whether an
+// account exists. The cost is derived from the stored credential: a legacy
+// hash hashed at a different cost must not re-open the timing gap.
+var dummyHashCache sync.Map // map[int][]byte
+
+// dummyPassword is the throwaway plaintext hashed for the timing equalizer.
+const dummyPassword = "microvnc-relay-timing-equalizer"
+
+// dummyPasswordHash returns a cached dummy bcrypt hash at cost.
+func dummyPasswordHash(cost int) []byte {
+	if cost < bcrypt.MinCost || cost > bcrypt.MaxCost {
+		cost = bcrypt.DefaultCost
+	}
+	if cached, ok := dummyHashCache.Load(cost); ok {
+		return cached.([]byte)
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(dummyPassword), cost)
+	if err != nil {
+		return nil
+	}
+	actual, _ := dummyHashCache.LoadOrStore(cost, hash)
+	return actual.([]byte)
+}
+
+// dummyPasswordHashFor derives the timing-equalizer cost from a stored hash.
+func dummyPasswordHashFor(storedHash string) []byte {
+	cost := bcrypt.DefaultCost
+	if c, err := bcrypt.Cost([]byte(storedHash)); err == nil {
+		cost = c
+	}
+	return dummyPasswordHash(cost)
+}
+
 // VerifyCredentials checks username and password against the stored bcrypt
 // hash. The state lock is released before the (expensive) bcrypt compare so
 // session validation is never blocked for a full bcrypt round.
@@ -357,8 +400,15 @@ func (a *AuthManager) VerifyCredentials(username, password string) (bool, error)
 		return false, ErrAuthFileBroken
 	}
 
-	if username != storedUser || storedHash == "" {
-		return false, nil
+	// Always run exactly one bcrypt compare: on a username mismatch use the
+	// dummy hash instead of returning early (timing oracle for user
+	// enumeration).
+	credentialMatches := storedHash != "" && username == storedUser
+	hashToCheck := storedHash
+	if !credentialMatches {
+		if dummy := dummyPasswordHashFor(storedHash); dummy != nil {
+			hashToCheck = string(dummy)
+		}
 	}
 
 	if err := a.acquireBcrypt(); err != nil {
@@ -366,7 +416,10 @@ func (a *AuthManager) VerifyCredentials(username, password string) (bool, error)
 	}
 	defer a.releaseBcrypt()
 
-	err := bcrypt.CompareHashAndPassword([]byte(storedHash), []byte(password))
+	err := bcrypt.CompareHashAndPassword([]byte(hashToCheck), []byte(password))
+	if !credentialMatches {
+		return false, nil
+	}
 	return err == nil, nil
 }
 
@@ -479,17 +532,20 @@ func (a *AuthManager) RequireAuth(next http.Handler) http.Handler {
 		}
 
 		if a.SetupRequired() {
-			http.Error(w, `{"error":"setup_required"}`, http.StatusForbidden)
+			writeError(w, http.StatusForbidden, "setup_required")
 			return
 		}
 		if a.AuthBroken() {
-			http.Error(w, `{"error":"auth_file_broken","remedy":"delete auth.json and restart"}`, http.StatusServiceUnavailable)
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"error":  "auth_file_broken",
+				"remedy": "delete auth.json and restart",
+			})
 			return
 		}
 
 		cookie, err := r.Cookie(sessionCookieName)
 		if err != nil || !a.ValidateSession(cookie.Value) {
-			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
 

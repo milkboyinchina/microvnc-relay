@@ -77,10 +77,10 @@ type Pinger struct {
 	wg      sync.WaitGroup // scheduler loop
 	probeWG sync.WaitGroup // individual probes and sweep goroutines
 
-	probeMu      sync.Mutex
+	probeMu       sync.Mutex
 	probesStopped bool
-	probeSem     chan struct{}
-	sweepRunning atomic.Bool
+	probeSem      chan struct{}
+	sweepRunning  atomic.Bool
 
 	started bool
 	stopped bool
@@ -103,9 +103,9 @@ func NewPinger(
 		log = slog.Default()
 	}
 
-	intervalSec := cfg.Telemetry.TargetPingIntervalSec
-	if intervalSec <= 0 {
-		intervalSec = 15
+	interval := cfg.Runtime().PingInterval
+	if interval <= 0 {
+		interval = 15 * time.Second
 	}
 
 	return &Pinger{
@@ -117,7 +117,7 @@ func NewPinger(
 		nextProbe:       make(map[string]time.Time),
 		stopCh:          make(chan struct{}),
 		probeSem:        make(chan struct{}, maxConcurrentProbes),
-		interval:        time.Duration(intervalSec) * time.Second,
+		interval:        interval,
 		nowFn:           time.Now,
 		jitterFn:        defaultJitter,
 	}
@@ -125,12 +125,12 @@ func NewPinger(
 
 // SetInterval updates the background probe cadence. It is safe to call before
 // or after Start; the scheduler reads the value on the next due calculation.
-func (p *Pinger) SetInterval(sec int) {
-	if sec <= 0 {
-		sec = 15
+func (p *Pinger) SetInterval(interval time.Duration) {
+	if interval <= 0 {
+		interval = 15 * time.Second
 	}
 	p.intervalMu.Lock()
-	p.interval = time.Duration(sec) * time.Second
+	p.interval = interval
 	p.intervalMu.Unlock()
 }
 
@@ -427,7 +427,7 @@ func (p *Pinger) ProbeDevice(dev config.DeviceConfig) DeviceProbeStatus {
 }
 
 func (p *Pinger) probeDevice(dev config.DeviceConfig) DeviceProbeStatus {
-	timeout := time.Duration(p.cfg.ConnectionLimits.DialTimeoutSec) * time.Second
+	timeout := time.Duration(p.cfg.Runtime().Limits.DialTimeoutSec) * time.Second
 	if timeout <= 0 || timeout > 5*time.Second {
 		timeout = 3 * time.Second
 	}

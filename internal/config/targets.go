@@ -1,8 +1,10 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,8 +43,15 @@ func LoadTargetsFile(path string) ([]DeviceConfig, error) {
 		return nil, err
 	}
 
+	// Reject unknown keys: a `devices:` typo must fail loudly instead of
+	// silently yielding zero targets.
 	var tf TargetsConfigFile
-	if err := yaml.Unmarshal(data, &tf); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&tf); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, nil // empty file: no targets, not an error
+		}
 		return nil, fmt.Errorf("parse targets yaml %s: %w", path, err)
 	}
 

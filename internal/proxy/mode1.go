@@ -198,7 +198,11 @@ func (m *Mode1Manager) acceptLoop(m1 *mode1Listener) {
 }
 
 func (m *Mode1Manager) handleClient(clientConn net.Conn, dev config.DeviceConfig) {
-	ConfigureTCPConn(clientConn, m.cfg.ConnectionLimits.TCPKeepAliveSec, m.cfg.ConnectionLimits.TCPUserTimeoutSec)
+	// One immutable snapshot per connection: SIGHUP may swap the live
+	// ConnectionLimits while this stream is running (finding F02).
+	settings := m.cfg.Runtime()
+	limits := settings.Limits
+	ConfigureTCPConn(clientConn, limits.TCPKeepAliveSec, limits.TCPUserTimeoutSec)
 
 	handshakeHeld := false
 	if m.handshakeSem != nil {
@@ -257,7 +261,7 @@ func (m *Mode1Manager) handleClient(clientConn net.Conn, dev config.DeviceConfig
 	}
 
 	targetAddr := net.JoinHostPort(dev.Host, fmt.Sprintf("%d", dev.Port))
-	dialTimeout := time.Duration(m.cfg.ConnectionLimits.DialTimeoutSec) * time.Second
+	dialTimeout := time.Duration(limits.DialTimeoutSec) * time.Second
 	if dialTimeout <= 0 {
 		dialTimeout = 5 * time.Second
 	}
@@ -274,7 +278,7 @@ func (m *Mode1Manager) handleClient(clientConn net.Conn, dev config.DeviceConfig
 		_ = clientConn.Close()
 		return
 	}
-	ConfigureTCPConn(targetConn, m.cfg.ConnectionLimits.TCPKeepAliveSec, m.cfg.ConnectionLimits.TCPUserTimeoutSec)
+	ConfigureTCPConn(targetConn, limits.TCPKeepAliveSec, limits.TCPUserTimeoutSec)
 
 	closeBoth := func() {
 		_ = clientConn.Close()
@@ -320,8 +324,8 @@ func (m *Mode1Manager) handleClient(clientConn net.Conn, dev config.DeviceConfig
 		clientConn,
 		targetConn,
 		sess,
-		m.cfg.ConnectionLimits,
-		m.cfg.Features.BandwidthMeteringEnabled,
+		limits,
+		settings.BandwidthOn,
 	)
 
 	m.log.Info("Mode 1 session closed",
