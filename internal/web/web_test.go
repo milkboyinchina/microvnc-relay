@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -329,6 +330,13 @@ func TestDeviceCRUDAndMetricsEndpoints(t *testing.T) {
 	}
 	if _, ok := metrics["audit_entries"]; !ok {
 		t.Error("expected audit_entries in metrics response")
+	}
+	// Phase D (§14.11): build/runtime identity (D1b) and Mode 2 pending
+	// counts + heap sys (D10b) are exposed on the metrics endpoint.
+	for _, key := range []string{"version", "go_version", "os", "arch", "heap_sys_mb", "mode2_pending"} {
+		if _, ok := metrics[key]; !ok {
+			t.Errorf("expected %s in metrics response", key)
+		}
 	}
 
 	// 6. POST /api/v1/system/reset-counters
@@ -884,6 +892,7 @@ func TestRouteMethodMatrix(t *testing.T) {
 		{http.MethodPost, "/api/v1/sessions", http.StatusMethodNotAllowed, "GET"},
 		{http.MethodGet, "/api/v1/sessions/sess-1", http.StatusMethodNotAllowed, "DELETE"},
 		{http.MethodPost, "/api/v1/metrics", http.StatusMethodNotAllowed, "GET"},
+		{http.MethodPost, "/api/v1/metrics/history", http.StatusMethodNotAllowed, "GET"},
 		{http.MethodPost, "/api/v1/logs", http.StatusMethodNotAllowed, "GET"},
 		{http.MethodGet, "/api/v1/system/reset-counters", http.StatusMethodNotAllowed, "POST"},
 		// Unknown API paths are JSON, not the static file server's text 404.
@@ -1330,6 +1339,287 @@ func TestCollectMetricsNilMeter(t *testing.T) {
 	}
 	if count, ok := metrics["active_sessions_count"].(int); !ok || count != 0 {
 		t.Fatalf("expected active_sessions_count to be 0, got %v", metrics["active_sessions_count"])
+	}
+}
+
+// TestCollectMetricsBuildAndMode2Fields covers the Phase D contract (§14.11):
+// D1b build/runtime identity keys (version, go_version, os, arch) and D10b
+// mode2_pending shape plus heap_sys_mb.
+func TestCollectMetricsBuildAndMode2Fields(t *testing.T) {
+	cfg := config.DefaultConfig()
+	api := NewAPIHandler(cfg, "", nil, nil, nil, nil, nil, nil, "test")
+
+	metrics := api.CollectMetrics()
+
+	// D1b: version/go_version/os/arch are always present and non-empty.
+	for _, key := range []string{"version", "go_version", "os", "arch"} {
+		got, ok := metrics[key].(string)
+		if !ok || got == "" {
+			t.Errorf("metrics[%q] = %v (%T), want a non-empty string", key, metrics[key], metrics[key])
+		}
+	}
+	// D1b amendment (§14.11): "version" prefers the ldflags-injected
+	// APIHandler.version (the value /api/v1/auth/status returns), not the
+	// build-info fallback.
+	if got := metrics["version"]; got != "test" {
+		t.Errorf("metrics[\"version\"] = %v, want %q (ldflags source)", got, "test")
+	}
+	if got := metrics["os"]; got != runtime.GOOS {
+		t.Errorf("metrics[\"os\"] = %v, want %q", got, runtime.GOOS)
+	}
+	if got := metrics["arch"]; got != runtime.GOARCH {
+		t.Errorf("metrics[\"arch\"] = %v, want %q", got, runtime.GOARCH)
+	}
+
+	// D10b: without a wired Mode 2 manager the pending pool reports 0/0.
+	assertMode2Pending(t, metrics, 0, 0)
+
+	// D10b: heap_sys_mb is present and positive.
+	sysMB, ok := metrics["heap_sys_mb"].(float64)
+	if !ok || sysMB <= 0 {
+		t.Errorf("metrics[\"heap_sys_mb\"] = %v (%T), want a positive float", metrics["heap_sys_mb"], metrics["heap_sys_mb"])
+	}
+
+	// D10b: a wired getter is reflected in the payload.
+	api.SetMode2PendingGetter(func() (server, viewer int) { return 3, 5 })
+	assertMode2Pending(t, api.CollectMetrics(), 3, 5)
+
+	// The wire shape must survive a JSON round-trip (the frontend consumes it).
+	data, err := json.Marshal(api.CollectMetrics())
+	if err != nil {
+		t.Fatalf("marshal metrics: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatalf("unmarshal metrics: %v", err)
+	}
+	assertMode2Pending(t, decoded, 3, 5)
+}
+
+// assertMode2Pending checks the mode2_pending object shape, accepting both the
+// in-process int values and the float64 values produced by JSON decoding.
+func assertMode2Pending(t *testing.T, metrics map[string]any, wantServer, wantViewer int) {
+	t.Helper()
+	raw, ok := metrics["mode2_pending"].(map[string]any)
+	if !ok {
+		t.Fatalf("metrics[\"mode2_pending\"] = %v (%T), want an object", metrics["mode2_pending"], metrics["mode2_pending"])
+	}
+	for _, tc := range []struct {
+		key  string
+		want int
+	}{{"server", wantServer}, {"viewer", wantViewer}} {
+		var got int
+		switch v := raw[tc.key].(type) {
+		case int:
+			got = v
+		case float64:
+			got = int(v)
+		default:
+			t.Errorf("mode2_pending[%q] = %v (%T), want a number", tc.key, raw[tc.key], raw[tc.key])
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("mode2_pending[%q] = %d, want %d", tc.key, got, tc.want)
+		}
+	}
+}
+
+// TestCollectMetricsVersionFallback covers the D1b amendment (plan §14.11):
+// when no ldflags version was injected, metrics fall back to the
+// ReadBuildInfo/"dev" logic instead of reporting an empty string.
+func TestCollectMetricsVersionFallback(t *testing.T) {
+	cfg := config.DefaultConfig()
+	api := NewAPIHandler(cfg, "", nil, nil, nil, nil, nil, nil, "")
+
+	metrics := api.CollectMetrics()
+	got, ok := metrics["version"].(string)
+	if !ok || got == "" {
+		t.Fatalf("metrics[\"version\"] = %v (%T), want a non-empty fallback", metrics["version"], metrics["version"])
+	}
+	if got != buildVersion() {
+		t.Errorf("metrics[\"version\"] = %q, want buildVersion() %q", got, buildVersion())
+	}
+}
+
+// TestMetricsHistoryEndpoint covers D2b (plan §14.11): GET
+// /api/v1/metrics/history returns the locked contract
+// {"slot_seconds":60,"slots":1440,"buckets":[...]} with Cache-Control:
+// no-store. Buckets are fed through the meter's real SampleTick path (60
+// 1 Hz ticks flush one minute bucket) and must come back oldest first.
+func TestMetricsHistoryEndpoint(t *testing.T) {
+	server, _, meter, _ := setupTestWebServer(t, false)
+	defer server.Stop(context.Background())
+	addr := "http://" + server.Addr()
+
+	type historyResp struct {
+		SlotSeconds int                     `json:"slot_seconds"`
+		Slots       int                     `json:"slots"`
+		Buckets     []proxy.BandwidthBucket `json:"buckets"`
+	}
+	getHistory := func() historyResp {
+		t.Helper()
+		resp, err := http.Get(addr + "/api/v1/metrics/history")
+		if err != nil {
+			t.Fatalf("GET /api/v1/metrics/history: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d", resp.StatusCode)
+		}
+		if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+			t.Errorf("Cache-Control = %q, want no-store", got)
+		}
+		var hist historyResp
+		if err := json.NewDecoder(resp.Body).Decode(&hist); err != nil {
+			t.Fatalf("decode history: %v", err)
+		}
+		return hist
+	}
+
+	// Empty ring: the locked constants and an empty (never null) bucket list.
+	empty := getHistory()
+	if empty.SlotSeconds != 60 {
+		t.Errorf("slot_seconds = %d, want 60", empty.SlotSeconds)
+	}
+	if empty.Slots != 1440 {
+		t.Errorf("slots = %d, want 1440", empty.Slots)
+	}
+	if empty.Buckets == nil {
+		t.Error("buckets = null, want [] for an empty ring")
+	}
+	if len(empty.Buckets) != 0 {
+		t.Errorf("buckets = %d entries, want 0 for an empty ring", len(empty.Buckets))
+	}
+
+	// Push two 1-minute buckets through the real SampleTick path: 60 ticks at
+	// 1 Hz flush the accumulated bytes as one bucket.
+	sess := meter.RegisterSession("lab-rpi", "Lab Pi", "mode1", "127.0.0.1:54321", "127.0.0.1:5900", func() {})
+	sess.AddRx(1024)
+	sess.AddTx(2048)
+	for i := 0; i < 60; i++ {
+		meter.SampleTick()
+	}
+	sess.AddRx(512)
+	sess.AddTx(256)
+	for i := 0; i < 60; i++ {
+		meter.SampleTick()
+	}
+
+	hist := getHistory()
+	if len(hist.Buckets) != 2 {
+		t.Fatalf("buckets = %d entries, want 2", len(hist.Buckets))
+	}
+	// Chronological order (oldest first) and exact accumulated bytes.
+	if hist.Buckets[0].RxBytes != 1024 || hist.Buckets[0].TxBytes != 2048 {
+		t.Errorf("oldest bucket = {rx:%d tx:%d}, want {rx:1024 tx:2048}",
+			hist.Buckets[0].RxBytes, hist.Buckets[0].TxBytes)
+	}
+	if hist.Buckets[1].RxBytes != 512 || hist.Buckets[1].TxBytes != 256 {
+		t.Errorf("newest bucket = {rx:%d tx:%d}, want {rx:512 tx:256}",
+			hist.Buckets[1].RxBytes, hist.Buckets[1].TxBytes)
+	}
+	if hist.Buckets[0].Timestamp > hist.Buckets[1].Timestamp {
+		t.Errorf("buckets out of order: %d > %d", hist.Buckets[0].Timestamp, hist.Buckets[1].Timestamp)
+	}
+	now := time.Now().Unix()
+	for i, b := range hist.Buckets {
+		if b.Timestamp <= now-300 || b.Timestamp > now {
+			t.Errorf("bucket %d timestamp %d outside [%d, %d]", i, b.Timestamp, now-300, now)
+		}
+	}
+}
+
+// TestMetricsHistoryRequiresAuth covers D2b's auth gate: the history endpoint
+// is a protected management endpoint (401 without a session, 200 with one).
+func TestMetricsHistoryRequiresAuth(t *testing.T) {
+	server, _, _, _ := setupTestWebServer(t, true)
+	defer server.Stop(context.Background())
+	addr := "http://" + server.Addr()
+
+	// Unauthenticated -> 401.
+	resp, err := http.Get(addr + "/api/v1/metrics/history")
+	if err != nil {
+		t.Fatalf("GET /api/v1/metrics/history: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 Unauthorized without session, got %d", resp.StatusCode)
+	}
+
+	// Login -> session cookie -> 200 with no-store.
+	goodLogin, _ := json.Marshal(map[string]string{"username": "admin", "password": "secret123"})
+	respGood, err := http.Post(addr+"/api/v1/login", "application/json", bytes.NewReader(goodLogin))
+	if err != nil {
+		t.Fatalf("POST /api/v1/login: %v", err)
+	}
+	defer respGood.Body.Close()
+	if respGood.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK for valid login, got %d", respGood.StatusCode)
+	}
+	var sessCookie *http.Cookie
+	for _, c := range respGood.Cookies() {
+		if c.Name == sessionCookieName {
+			sessCookie = c
+			break
+		}
+	}
+	if sessCookie == nil || sessCookie.Value == "" {
+		t.Fatal("expected non-empty session cookie after successful login")
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, addr+"/api/v1/metrics/history", nil)
+	req.AddCookie(sessCookie)
+	respAuthed, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("authed GET /api/v1/metrics/history: %v", err)
+	}
+	defer respAuthed.Body.Close()
+	if respAuthed.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK with session cookie, got %d", respAuthed.StatusCode)
+	}
+	if got := respAuthed.Header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", got)
+	}
+}
+
+// TestTelemetryPayloadOmitsHistory pins the D2b contract clause that the
+// 1,440-bucket history must NEVER ride the 1 Hz WebSocket payload
+// (BuildTelemetryPayload), even when the ring is full.
+func TestTelemetryPayloadOmitsHistory(t *testing.T) {
+	cfg := config.DefaultConfig()
+	meter := proxy.NewTrafficMeter(true)
+	api := NewAPIHandler(cfg, "", meter, nil, nil, nil, nil, nil, "test")
+
+	// Fill the ring through the real SampleTick path.
+	sess := meter.RegisterSession("lab-rpi", "Lab Pi", "mode1", "127.0.0.1:54321", "127.0.0.1:5900", func() {})
+	sess.AddRx(100)
+	sess.AddTx(50)
+	for i := 0; i < 60; i++ {
+		meter.SampleTick()
+	}
+	// Sanity: the history endpoint's source really has a bucket.
+	if snap := meter.Snapshot(true); len(snap.History24h) != 1 {
+		t.Fatalf("ring holds %d buckets, want 1 (test setup broken)", len(snap.History24h))
+	}
+
+	payload := api.BuildTelemetryPayload()
+	if bytes.Contains(payload, []byte("history_24h")) || bytes.Contains(payload, []byte("buckets")) {
+		t.Fatalf("1 Hz WS payload must not contain history buckets: %s", payload)
+	}
+
+	var decoded map[string]any
+	if err := json.Unmarshal(payload, &decoded); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	for _, key := range []string{"history", "history_24h", "buckets"} {
+		if _, ok := decoded[key]; ok {
+			t.Errorf("payload top level must not contain %q", key)
+		}
+	}
+	if metrics, ok := decoded["metrics"].(map[string]any); ok {
+		if _, ok := metrics["history_24h"]; ok {
+			t.Error("payload metrics must not contain history_24h")
+		}
 	}
 }
 
@@ -2039,6 +2329,291 @@ func TestSecurityUIMarkers(t *testing.T) {
 	} {
 		if !strings.Contains(js, marker) {
 			t.Errorf("frontend modules are missing %s", marker)
+		}
+	}
+}
+
+// TestResetCountersScopes covers D5b (plan §14.11): POST
+// /api/v1/system/reset-counters accepts ?scope=all|traffic|logs with "all" as
+// the default (the legacy traffic+logs behavior), echoes the applied scope,
+// records it in the audit ring, and rejects unknown scopes with a JSON 400
+// without resetting anything.
+func TestResetCountersScopes(t *testing.T) {
+	server, _, meter, appLogger := setupTestWebServer(t, false)
+	defer server.Stop(context.Background())
+	addr := "http://" + server.Addr()
+
+	const probeRx, probeTx = 4096, 8192
+
+	// seedState puts a non-zero cumulative meter reading and a marked log-ring
+	// entry in place, so each scope's effect can be observed independently.
+	// It first zeroes both stores so every case starts from the same baseline
+	// (the meter's cumulative counters would otherwise accumulate across cases).
+	seedState := func() {
+		meter.ResetCounters()
+		appLogger.Reset()
+		sess := meter.RegisterSession("lab-rpi", "Lab Pi", "mode1", "127.0.0.1:54321", "127.0.0.1:5900", func() {})
+		if sess == nil {
+			t.Fatal("RegisterSession returned nil")
+		}
+		sess.AddRx(probeRx)
+		sess.AddTx(probeTx)
+		slog.New(appLogger).Info("d5b-scope-probe")
+	}
+
+	cumulative := func() (rx, tx uint64) {
+		snap := meter.Snapshot(false)
+		return snap.TotalCumulativeRx, snap.TotalCumulativeTx
+	}
+	ringHasProbe := func() bool {
+		for _, e := range appLogger.Entries() {
+			if strings.Contains(e.Formatted, "d5b-scope-probe") {
+				return true
+			}
+		}
+		return false
+	}
+
+	postScope := func(scope string) *http.Response {
+		t.Helper()
+		url := addr + "/api/v1/system/reset-counters"
+		if scope != "" {
+			url += "?scope=" + scope
+		}
+		resp, err := http.Post(url, "application/json", nil)
+		if err != nil {
+			t.Fatalf("POST %s: %v", url, err)
+		}
+		return resp
+	}
+
+	cases := []struct {
+		scope     string
+		wantScope string
+		wantMeter bool // true: the meter must be zeroed
+		wantRing  bool // true: the log ring must be cleared
+	}{
+		{"", "all", true, true},             // default = legacy traffic+logs
+		{"traffic", "traffic", true, false}, // meter only, ring untouched
+		{"logs", "logs", false, true},       // ring only, meter untouched
+	}
+	for _, tc := range cases {
+		seedState()
+		resp := postScope(tc.scope)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("scope=%q: status %d, want 200", tc.scope, resp.StatusCode)
+		}
+		var body struct {
+			OK    bool   `json:"ok"`
+			Scope string `json:"scope"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+			t.Fatalf("scope=%q: decode reset response: %v", tc.scope, err)
+		}
+		resp.Body.Close()
+		if !body.OK || body.Scope != tc.wantScope {
+			t.Fatalf("scope=%q: response ok=%v scope=%q, want ok=true scope=%q",
+				tc.scope, body.OK, body.Scope, tc.wantScope)
+		}
+		rx, tx := cumulative()
+		if tc.wantMeter && (rx != 0 || tx != 0) {
+			t.Fatalf("scope=%q: meter not reset (rx=%d tx=%d)", tc.scope, rx, tx)
+		}
+		if !tc.wantMeter && (rx != probeRx || tx != probeTx) {
+			t.Fatalf("scope=%q: meter must stay untouched, got rx=%d tx=%d", tc.scope, rx, tx)
+		}
+		if tc.wantRing && len(appLogger.Entries()) != 0 {
+			t.Fatalf("scope=%q: log ring not cleared (%d entries)", tc.scope, len(appLogger.Entries()))
+		}
+		if !tc.wantRing && !ringHasProbe() {
+			t.Fatalf("scope=%q: log ring must stay untouched (probe entry missing)", tc.scope)
+		}
+	}
+
+	// Unknown scope: JSON 400, nothing reset.
+	seedState()
+	resp := postScope("bogus")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("scope=bogus: status %d, want 400", resp.StatusCode)
+	}
+	var errBody map[string]string
+	if err := json.NewDecoder(resp.Body).Decode(&errBody); err != nil {
+		t.Fatalf("scope=bogus: decode error body: %v", err)
+	}
+	resp.Body.Close()
+	if errBody["error"] == "" {
+		t.Fatalf("scope=bogus: expected JSON error envelope, got %v", errBody)
+	}
+	if rx, tx := cumulative(); rx != probeRx || tx != probeTx {
+		t.Fatalf("scope=bogus: meter must stay untouched, got rx=%d tx=%d", rx, tx)
+	}
+	if !ringHasProbe() {
+		t.Fatal("scope=bogus: log ring must stay untouched (probe entry missing)")
+	}
+
+	// The audit ring records the scope of every successful reset, in order.
+	respAudit, err := http.Get(addr + "/api/v1/audit")
+	if err != nil {
+		t.Fatalf("GET /api/v1/audit: %v", err)
+	}
+	defer respAudit.Body.Close()
+	var audit struct {
+		Entries []AuditEntry `json:"entries"`
+	}
+	if err := json.NewDecoder(respAudit.Body).Decode(&audit); err != nil {
+		t.Fatalf("decode audit: %v", err)
+	}
+	var targets []string
+	for _, e := range audit.Entries {
+		if e.Action == "reset_counters" {
+			targets = append(targets, e.Target)
+		}
+	}
+	wantTargets := []string{"all", "traffic", "logs"}
+	if len(targets) != len(wantTargets) {
+		t.Fatalf("audit reset_counters targets = %v, want %v", targets, wantTargets)
+	}
+	for i := range wantTargets {
+		if targets[i] != wantTargets[i] {
+			t.Fatalf("audit reset_counters targets = %v, want %v", targets, wantTargets)
+		}
+	}
+}
+
+// TestAccessibilityResponsiveAndToastMarkers covers D7/D8/D12's frontend half
+// without a browser test runner (DEC8 keeps the visual matrix manual): dialog
+// semantics, live regions, reduced-motion/breakpoint CSS and the bounded toast
+// stack must stay present in the embedded assets.
+func TestAccessibilityResponsiveAndToastMarkers(t *testing.T) {
+	read := func(name string) string {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join("../../web/dist", name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		return string(data)
+	}
+	html := read("index.html")
+	css := read("style.css")
+	app := read("app.js")
+	util := read("util.js")
+
+	for _, marker := range []string{
+		// D7: dialog semantics, captions, keyboard affordances.
+		`role="dialog"`,
+		`aria-modal="true"`,
+		`aria-labelledby="device-modal-title"`,
+		`aria-labelledby="login-modal-title"`,
+		`aria-labelledby="password-modal-title"`,
+		`<caption class="sr-only">`,
+		`class="skip-link"`,
+		`id="btn-signin"`,
+		// D12: favicon and meta description.
+		`rel="icon"`,
+		`name="description"`,
+	} {
+		if !strings.Contains(html, marker) {
+			t.Errorf("index.html is missing %s", marker)
+		}
+	}
+
+	for _, marker := range []string{
+		// D7
+		`:focus-visible`,
+		`@media (prefers-reduced-motion: reduce)`,
+		`.sr-only`,
+		// D8
+		`@media (max-width: 1024px)`,
+		`@media (max-width: 640px)`,
+		`.scroll-hint`,
+	} {
+		if !strings.Contains(css, marker) {
+			t.Errorf("style.css is missing %s", marker)
+		}
+	}
+
+	for _, marker := range []string{
+		`aria-live`,
+		`planToastStack`,
+		`MAX_VISIBLE_TOASTS`,
+		`modalStack`,
+		`event.key === 'Escape'`,
+	} {
+		if !strings.Contains(app, marker) {
+			t.Errorf("app.js is missing %s", marker)
+		}
+	}
+	for _, marker := range []string{`planToastStack`, `MAX_VISIBLE_TOASTS`} {
+		if !strings.Contains(util, marker) {
+			t.Errorf("util.js is missing %s", marker)
+		}
+	}
+}
+
+// TestPhaseDUIMetricsMarkers covers the frontend half of D1/D5/D10 without a
+// browser: the hardcoded version/arch labels are gone, the metrics and
+// bind-error hooks exist, and each destructive action sends its own reset
+// scope. The pure helper logic is covered by node:test in web/test/.
+func TestPhaseDUIMetricsMarkers(t *testing.T) {
+	htmlData, err := os.ReadFile("../../web/dist/index.html")
+	if err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	html := string(htmlData)
+
+	for _, marker := range []string{
+		`id="relay-version">unknown<`,
+		`id="stat-arch-info">unknown<`,
+		`id="stat-go-version"`,
+		`id="stat-heap-sys"`,
+		`id="stat-ws-clients"`,
+		`id="stat-mode2-pending"`,
+		`id="stat-admission-rejects"`,
+		`id="stat-splice-directions"`,
+		`id="stat-splice-fallbacks"`,
+		`id="bind-error-banner"`,
+		`id="bind-error-dismiss"`,
+	} {
+		if !strings.Contains(html, marker) {
+			t.Errorf("index.html is missing %s", marker)
+		}
+	}
+	for _, stale := range []string{"v0.1.0-alpha", "ARMv7 / Linux"} {
+		if strings.Contains(html, stale) {
+			t.Errorf("index.html still hardcodes %q", stale)
+		}
+	}
+
+	appData, err := os.ReadFile("../../web/dist/app.js")
+	if err != nil {
+		t.Fatalf("read app.js: %v", err)
+	}
+	app := string(appData)
+	for _, marker := range []string{
+		"function applyMetrics",
+		"function applyRuntimeInfo",
+		"function fetchMetricsSnapshot",
+		"function updateBindErrorBanner",
+		"/api/v1/system/reset-counters?scope=traffic",
+		"/api/v1/system/reset-counters?scope=logs",
+	} {
+		if !strings.Contains(app, marker) {
+			t.Errorf("app.js is missing %s", marker)
+		}
+	}
+
+	utilData, err := os.ReadFile("../../web/dist/util.js")
+	if err != nil {
+		t.Fatalf("read util.js: %v", err)
+	}
+	util := string(utilData)
+	for _, marker := range []string{
+		"export function bindErrorSignature",
+		"export function shortID",
+		"export function isReverseOnlyMode2",
+	} {
+		if !strings.Contains(util, marker) {
+			t.Errorf("util.js is missing %s", marker)
 		}
 	}
 }

@@ -36,6 +36,39 @@
   padding: 0;
 }
 
+/* Visually hidden but available to screen readers (table captions, status
+   words that must not depend on color). */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Keyboard-only skip link (plan D7): hidden until focused. */
+.skip-link {
+  position: absolute;
+  left: 12px;
+  top: -48px;
+  z-index: 10000;
+  padding: 8px 14px;
+  background-color: var(--accent-cyan);
+  color: #0b0f19;
+  border-radius: var(--radius-sm);
+  font-weight: 600;
+  text-decoration: none;
+  transition: top 0.15s ease-in-out;
+}
+
+.skip-link:focus {
+  top: 12px;
+}
+
 body {
   background-color: var(--bg-primary);
   color: var(--text-primary);
@@ -260,16 +293,39 @@ body {
   cursor: help;
 }
 
-.status-indicator.live {
-  color: var(--accent-green);
+.status-indicator {
   font-weight: 600;
   font-size: 12px;
+  font-family: var(--font-mono);
+}
+
+.status-indicator.live {
+  color: var(--accent-green);
+}
+
+.status-indicator.stale {
+  color: var(--accent-yellow);
+}
+
+.status-indicator.connecting {
+  color: var(--text-muted);
 }
 
 /* Tables */
 .table-responsive {
   width: 100%;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  /* Edge shadows appear only while the table actually overflows; the local
+     gradients scroll with the content, the radial shadows stay pinned. */
+  background:
+    linear-gradient(to right, var(--bg-card) 30%, rgba(31, 41, 55, 0)) left center,
+    linear-gradient(to left, var(--bg-card) 30%, rgba(31, 41, 55, 0)) right center,
+    radial-gradient(farthest-side at 0 50%, rgba(0, 0, 0, 0.45), rgba(0, 0, 0, 0)) left center,
+    radial-gradient(farthest-side at 100% 50%, rgba(0, 0, 0, 0.45), rgba(0, 0, 0, 0)) right center;
+  background-repeat: no-repeat;
+  background-size: 40px 100%, 40px 100%, 14px 100%, 14px 100%;
+  background-attachment: local, local, scroll, scroll;
 }
 
 .table {
@@ -357,6 +413,11 @@ body {
   background-color: var(--accent-cyan-hover);
 }
 
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .btn-outline {
   background-color: transparent;
   border-color: var(--border-color);
@@ -430,7 +491,17 @@ body {
   box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.7);
   width: 100%;
   max-width: 540px;
+  max-height: calc(100vh - 32px);
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
+}
+
+/* Keep header/footer visible and let a tall form body scroll (small screens). */
+.modal-dialog > form {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
 }
 
 .modal-dialog.modal-sm {
@@ -468,6 +539,8 @@ body {
   display: flex;
   flex-direction: column;
   gap: 16px;
+  overflow-y: auto;
+  min-height: 0;
 }
 
 .modal-footer {
@@ -521,6 +594,68 @@ body {
   color: var(--text-muted);
 }
 
+/* Inline device-form validation (plan D6) */
+.form-control.invalid {
+  border-color: var(--accent-red);
+}
+
+.form-control.invalid:focus {
+  border-color: var(--accent-red);
+}
+
+.form-error {
+  display: none;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--accent-red);
+}
+
+/* Conditional Mode 1 / Mode 2 explanation under the routing fields */
+.mode-hint {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  background-color: var(--bg-input);
+  border: 1px dashed var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+}
+
+.mode-hint.mode2 {
+  color: var(--accent-yellow);
+  border-color: rgba(251, 191, 36, 0.5);
+}
+
+/* Target host/port are not used by reverse-only Mode 2 devices. */
+.form-row.mode-disabled {
+  opacity: 0.55;
+}
+
+/* In-flight button state (plan D4/D6): text is set by JS, spinner by CSS. */
+.btn-loading {
+  cursor: progress;
+  opacity: 0.85;
+}
+
+.btn-loading::after {
+  content: "";
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-left: 6px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  vertical-align: -1px;
+  animation: btn-spin 0.7s linear infinite;
+}
+
+@keyframes btn-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .checkbox-label {
   display: flex;
   align-items: center;
@@ -563,8 +698,39 @@ body {
   color: var(--accent-red);
 }
 
+/* Bind-error banner (plan D10): message block plus a dismiss button. */
+.banner-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.banner-row .btn {
+  flex: none;
+}
+
+.banner-detail {
+  margin-top: 6px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
 .text-muted {
   color: var(--text-muted);
+}
+
+/* Secondary line inside a table cell (replaces former inline styles). */
+.cell-sub {
+  font-size: 11px;
+}
+
+.port-conflict-note {
+  color: var(--accent-yellow);
+  font-size: 11px;
+  margin-top: 2px;
 }
 
 .py-4 {
@@ -586,8 +752,8 @@ body {
 
 .toast {
   pointer-events: auto;
-  min-width: 280px;
-  max-width: 420px;
+  min-width: 0;
+  max-width: min(420px, calc(100vw - 48px));
   background-color: var(--bg-card);
   border: 1px solid var(--border-color);
   border-left: 4px solid var(--accent-cyan);
@@ -634,4 +800,375 @@ body {
     transform: translateY(-8px);
   }
 }
+
+/* The hidden attribute must win over component display rules (SVG included). */
+[hidden] {
+  display: none !important;
+}
+
+/* 24 h bandwidth history chart (plan D2): one SVG, two bar paths. */
+.history-panel {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border-color);
+  max-width: 680px;
+}
+
+.history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.history-title {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+}
+
+.history-meta {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+}
+
+.history-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.history-legend .legend-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+.history-legend .legend-swatch.rx {
+  background-color: var(--accent-cyan);
+}
+
+.history-legend .legend-swatch.tx {
+  background-color: var(--accent-purple);
+  margin-left: 8px;
+}
+
+.history-chart {
+  position: relative;
+  min-height: 158px;
+  padding: 8px;
+  background-color: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+}
+
+.history-svg {
+  display: block;
+  width: 100%;
+  height: 140px;
+}
+
+.history-rx {
+  fill: var(--accent-cyan);
+}
+
+.history-tx {
+  fill: var(--accent-purple);
+}
+
+.history-baseline {
+  stroke: var(--border-color);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+.history-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.history-axis {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 4px;
+  font-size: 10px;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+}
+
+/* Table toolbar, client-side filter and sortable headers (plan D14). */
+.table-toolbar {
+  display: flex;
+  gap: 10px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border-color);
+  background-color: var(--bg-secondary);
+}
+
+.table-filter {
+  flex: 1;
+  max-width: 320px;
+  padding: 5px 10px;
+  font-size: 12px;
+}
+
+.table th.sortable {
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.table th.sortable:hover {
+  color: var(--text-primary);
+}
+
+.table th.sortable:focus-visible {
+  outline: 2px solid var(--accent-cyan);
+  outline-offset: -2px;
+}
+
+.table th.sortable[aria-sort="ascending"]::after {
+  content: " ▲";
+  color: var(--accent-cyan);
+}
+
+.table th.sortable[aria-sort="descending"]::after {
+  content: " ▼";
+  color: var(--accent-cyan);
+}
+
+/* Log auto-refresh toggle + paused indicator (plan D13). */
+.log-actions {
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.auto-refresh-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.auto-refresh-toggle input {
+  accent-color: var(--accent-cyan);
+  cursor: pointer;
+}
+
+.auto-refresh-state {
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--accent-yellow);
+}
+
+/* --- Keyboard focus (plan D7) ---------------------------------------------
+   One visible ring for keyboard users; pointer clicks keep the old look. */
+:focus-visible {
+  outline: 2px solid var(--accent-cyan);
+  outline-offset: 2px;
+}
+
+.form-control:focus-visible {
+  outline-offset: 0;
+  border-color: var(--accent-cyan);
+}
+
+.table-responsive:focus-visible,
+.log-viewer:focus-visible {
+  outline-offset: -2px;
+}
+
+/* The dialog itself is focused programmatically when it has no fields. */
+.modal-dialog:focus {
+  outline: none;
+}
+
+/* --- Reduced motion (plan D7) ---------------------------------------------
+   Honor the OS/browser preference: transitions and animations collapse to
+   an instant state change; the toast/spinner JS timers still run. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* --- Responsive layout (plan D8): 320 px / 768 px / 1440 px targets ------- */
+
+.scroll-hint {
+  display: none;
+  padding: 4px 16px 10px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+}
+
+@media (max-width: 1024px) {
+  .header {
+    padding: 10px 14px;
+    gap: 10px;
+  }
+
+  .container {
+    margin: 16px auto;
+  }
+
+  /* Tables get a real minimum width so overflow (and the hint) is honest. */
+  .table {
+    min-width: 720px;
+  }
+
+  .scroll-hint {
+    display: block;
+  }
+}
+
+@media (max-width: 640px) {
+  .header {
+    padding: 8px 10px;
+    gap: 8px;
+  }
+
+  .header-brand {
+    gap: 8px;
+  }
+
+  .brand-text h1 {
+    font-size: 16px;
+  }
+
+  .header-metrics {
+    gap: 6px;
+    width: 100%;
+  }
+
+  .metric-pill {
+    padding: 3px 8px;
+    gap: 4px;
+    flex: 1 1 auto;
+  }
+
+  .pill-label {
+    font-size: 10px;
+  }
+
+  .pill-value {
+    font-size: 12px;
+  }
+
+  .header-metrics .btn {
+    padding: 5px 10px;
+    font-size: 12px;
+  }
+
+  .container {
+    margin: 10px auto;
+    padding: 0 8px;
+  }
+
+  .card-header {
+    padding: 12px;
+  }
+
+  .card-body {
+    padding: 12px;
+  }
+
+  .card-body.p-0 {
+    padding: 0;
+  }
+
+  /* Two-column form rows become one column. */
+  .form-row {
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .modal-backdrop {
+    padding: 8px;
+  }
+
+  .modal-dialog {
+    max-height: calc(100vh - 16px);
+  }
+
+  .modal-body {
+    padding: 14px;
+  }
+
+  .modal-footer {
+    flex-wrap: wrap;
+  }
+
+  .table-toolbar {
+    padding: 8px 12px;
+  }
+
+  .table-filter {
+    max-width: none;
+    flex: 1 1 100%;
+  }
+
+  .table th,
+  .table td {
+    padding: 10px 12px;
+  }
+
+  .btn-group {
+    flex-wrap: wrap;
+  }
+
+  .history-panel {
+    max-width: none;
+  }
+
+  .log-viewer {
+    max-height: 200px;
+    padding: 12px;
+  }
+}
+
+@media (max-width: 400px) {
+  .header-metrics .btn {
+    flex: 1 1 auto;
+  }
+
+  .toast-container {
+    left: 10px;
+    right: 10px;
+    bottom: 10px;
+  }
+
+  .toast {
+    max-width: none;
+    width: 100%;
+    padding: 10px 12px;
+  }
+
+  .stat-num {
+    font-size: 20px;
+  }
+}
+
 

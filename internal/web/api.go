@@ -29,6 +29,10 @@ type APIHandler struct {
 	limiter          *LoginRateLimiter
 	audit            *auditRing
 	connStatsGetter  func() ConnStats
+	// mode2PendingGetter reports the Mode 2 pending-pool counts (reverse
+	// servers and viewers waiting) for metrics; nil means Mode 2 is disabled
+	// or unwired, and metrics then report 0/0 (plan D10b).
+	mode2PendingGetter func() (server, viewer int)
 
 	// deviceMu serializes whole device transactions (snapshot through
 	// activation and rollback) so two concurrent admin mutations cannot
@@ -44,6 +48,12 @@ func (a *APIHandler) SetAdmissionController(admission *proxy.AdmissionController
 // SetConnStatsGetter attaches the HTTP connection-limiter snapshot used by metrics.
 func (a *APIHandler) SetConnStatsGetter(fn func() ConnStats) {
 	a.connStatsGetter = fn
+}
+
+// SetMode2PendingGetter attaches the Mode 2 pending-pool snapshot used by
+// metrics (plan D10b). When unset, metrics report 0/0 (Mode 2 disabled).
+func (a *APIHandler) SetMode2PendingGetter(fn func() (server, viewer int)) {
+	a.mode2PendingGetter = fn
 }
 
 // NewAPIHandler initializes the API router and telemetry hub.
@@ -159,6 +169,11 @@ func (a *APIHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("/api/v1/sessions/", wrap(a.handleSessionRouteFallback))
 	registerRoute(mux, "/api/v1/metrics", wrapFallback,
 		routeHandler{http.MethodGet, wrap(a.handleMetrics)})
+	// D2b (plan §14.11): the 24 h bandwidth ring, served on demand. Kept off
+	// the 1 Hz WebSocket payload by contract; auth-protected like every other
+	// management endpoint, and no-store via writeJSON + the noStoreAPI middleware.
+	registerRoute(mux, "/api/v1/metrics/history", wrapFallback,
+		routeHandler{http.MethodGet, wrap(a.handleMetricsHistory)})
 	registerRoute(mux, "/api/v1/logs", wrapFallback,
 		routeHandler{http.MethodGet, wrap(a.handleLogs)})
 	registerRoute(mux, "/api/v1/system/reset-counters", wrapFallback,

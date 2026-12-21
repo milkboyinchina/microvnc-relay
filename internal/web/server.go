@@ -332,6 +332,15 @@ func (s *Server) SetAdmissionController(admission *proxy.AdmissionController) {
 	}
 }
 
+// SetMode2PendingGetter attaches the Mode 2 pending-pool counts so metrics can
+// report waiting reverse servers and viewers (plan D10b). When unset, metrics
+// report 0/0 (Mode 2 disabled or unwired).
+func (s *Server) SetMode2PendingGetter(fn func() (server, viewer int)) {
+	if s.api != nil {
+		s.api.SetMode2PendingGetter(fn)
+	}
+}
+
 // Start opens the HTTP listener and starts the 1Hz WebSocket telemetry broadcaster.
 // If features.webui_enabled is false, Start is a no-op (Headless Pure Relay mode).
 func (s *Server) Start() error {

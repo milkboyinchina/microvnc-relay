@@ -176,6 +176,12 @@ func main() {
 	}
 	webServer.SetBindErrorsGetter(mode1Mgr.GetBindErrors)
 	webServer.SetAdmissionController(admission)
+	// D10b (plan §14.11): expose Mode 2 pending-pool counts in metrics. The
+	// manager only populates its pools while its listeners run, so a disabled
+	// Mode 2 naturally reports 0/0.
+	webServer.SetMode2PendingGetter(func() (server, viewer int) {
+		return mode2Mgr.PendingServerCount(), mode2Mgr.PendingViewerCount()
+	})
 
 	if err := webServer.Start(); err != nil {
 		slog.Error("[PORT COLLISION] Failed to start WebUI server listener", "error", err)
