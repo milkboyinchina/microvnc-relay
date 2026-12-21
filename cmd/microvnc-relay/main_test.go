@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/milkboyinchina/microvnc-relay/internal/config"
 )
 
 func TestBuildShutdownStepsOrder(t *testing.T) {
@@ -190,4 +193,68 @@ func TestFindRunningPIDReportsStale(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "stale") {
 		t.Fatalf("expected stale PID report, got %v", err)
 	}
+}
+
+// captureSlogWarnings runs fn with slog's default handler redirected into a
+// buffer and returns everything it logged at Warn level or above.
+func captureSlogWarnings(t *testing.T, fn func()) string {
+	t.Helper()
+	var buf strings.Builder
+	orig := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	defer slog.SetDefault(orig)
+	fn()
+	return buf.String()
+}
+
+// TestCheckWebUIExposureRefusesInsecureCombination covers B4 wiring: the
+// dangerous combination (auth off + non-loopback bind + ACL off) must be
+// refused, warnings must reach the log, and security.allow_insecure_bind
+// must be the only override.
+func TestCheckWebUIExposureRefusesInsecureCombination(t *testing.T) {
+	insecure := func() *config.Config {
+		cfg := config.DefaultConfig()
+		cfg.Server.WebBind = "0.0.0.0:8080"
+		cfg.Security.AuthEnabled = false
+		cfg.AccessControl.Enabled = false
+		return cfg
+	}
+
+	t.Run("refuses without the opt-out", func(t *testing.T) {
+		cfg := insecure()
+		out := captureSlogWarnings(t, func() {
+			if err := checkWebUIExposure(cfg); err == nil {
+				t.Fatal("expected refusal for the insecure combination")
+			}
+		})
+		if !strings.Contains(out, "auth_enabled is false") {
+			t.Errorf("expected auth warning in log output, got %q", out)
+		}
+	})
+
+	t.Run("allows with allow_insecure_bind", func(t *testing.T) {
+		cfg := insecure()
+		cfg.Security.AllowInsecureBind = true
+		out := captureSlogWarnings(t, func() {
+			if err := checkWebUIExposure(cfg); err != nil {
+				t.Fatalf("allow_insecure_bind must permit startup: %v", err)
+			}
+		})
+		if !strings.Contains(out, "allow_insecure_bind is true") {
+			t.Errorf("expected explicit opt-out warning in log output, got %q", out)
+		}
+	})
+
+	t.Run("safe configuration is silent", func(t *testing.T) {
+		cfg := config.DefaultConfig()
+		cfg.Server.WebBind = "127.0.0.1:8080"
+		out := captureSlogWarnings(t, func() {
+			if err := checkWebUIExposure(cfg); err != nil {
+				t.Fatalf("loopback+auth must start cleanly: %v", err)
+			}
+		})
+		if out != "" {
+			t.Errorf("expected no warnings for loopback+auth, got %q", out)
+		}
+	})
 }

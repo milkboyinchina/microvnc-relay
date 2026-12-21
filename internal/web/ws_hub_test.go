@@ -110,6 +110,9 @@ func TestWSHubRejectsMissingVersion(t *testing.T) {
 func TestWSHubEvictsOldestClientAtCap(t *testing.T) {
 	hub := NewWSHub()
 	hub.SetMaxClients(2)
+	// The per-IP cap is exercised by its own test; this one needs three
+	// sockets from the same address to reach the global eviction path.
+	hub.SetMaxPerIP(8)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = hub.HandleUpgrade(w, r)
 	}))
@@ -543,4 +546,156 @@ func TestWSHubBroadcastEvictsStalledClient(t *testing.T) {
 	if got := hub.Stats().Evicted; got != 1 {
 		t.Fatalf("expected 1 eviction, got %d", got)
 	}
+}
+
+// TestWSHubPerIPCap covers B11: one source address may hold at most two
+// telemetry sockets; the third upgrade is rejected with 429 and counted.
+func TestWSHubPerIPCap(t *testing.T) {
+	hub, addr := newWSHubServer(t)
+	origin := "http://" + addr
+
+	var held []*wsTestConn
+	for i := 0; i < defaultMaxWSPerIP; i++ {
+		_, c := wsHandshake(t, addr, origin, "13")
+		if c == nil {
+			t.Fatalf("connection %d was not upgraded", i)
+		}
+		held = append(held, c)
+	}
+	defer func() {
+		for _, c := range held {
+			_ = c.conn.Close()
+		}
+	}()
+
+	status, c := wsHandshake(t, addr, origin, "13")
+	if c != nil {
+		_ = c.conn.Close()
+		t.Fatal("third connection from the same IP must be rejected")
+	}
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429", status)
+	}
+	if got := hub.Stats().IPRejected; got != 1 {
+		t.Fatalf("IPRejected = %d, want 1", got)
+	}
+}
+
+// hubPerIPSlots sums the per-address reservations. It must return to zero once
+// every client is gone (R-B07).
+func hubPerIPSlots(hub *WSHub) int {
+	hub.mu.RLock()
+	defer hub.mu.RUnlock()
+	total := 0
+	for _, n := range hub.perIP {
+		total += n
+	}
+	return total
+}
+
+func waitForHubCondition(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// TestWSHubPerIPSlotReleaseOnClientClose covers R-B07: closing a telemetry
+// socket releases its per-IP reservation so the slot is reusable.
+func TestWSHubPerIPSlotReleaseOnClientClose(t *testing.T) {
+	hub, addr := newWSHubServer(t)
+	origin := "http://" + addr
+
+	_, c1 := wsHandshake(t, addr, origin, "13")
+	if c1 == nil {
+		t.Fatal("first websocket was not upgraded")
+	}
+	_, c2 := wsHandshake(t, addr, origin, "13")
+	if c2 == nil {
+		t.Fatal("second websocket was not upgraded")
+	}
+	if got := hubPerIPSlots(hub); got != 2 {
+		t.Fatalf("per-IP slots = %d, want 2", got)
+	}
+
+	_ = c1.conn.Close()
+	_ = c2.conn.Close()
+	waitForHubCondition(t, "per-IP slots released after client close", func() bool {
+		return hubPerIPSlots(hub) == 0
+	})
+
+	// With the cap lowered to one, a new upgrade only succeeds if the closed
+	// clients' slots were actually released.
+	hub.SetMaxPerIP(1)
+	_, c3 := wsHandshake(t, addr, origin, "13")
+	if c3 == nil {
+		t.Fatal("released per-IP slot was not reusable")
+	}
+	_ = c3.conn.Close()
+}
+
+// TestWSHubPerIPSlotReleaseOnEviction covers R-B07: evicting the oldest client
+// at the global cap releases that client's per-IP reservation exactly once.
+func TestWSHubPerIPSlotReleaseOnEviction(t *testing.T) {
+	hub, addr := newWSHubServer(t)
+	hub.SetMaxClients(1)
+	hub.SetMaxPerIP(8)
+	origin := "http://" + addr
+
+	_, c1 := wsHandshake(t, addr, origin, "13")
+	if c1 == nil {
+		t.Fatal("first websocket was not upgraded")
+	}
+	_, c2 := wsHandshake(t, addr, origin, "13")
+	if c2 == nil {
+		t.Fatal("second websocket was not upgraded")
+	}
+
+	if got := hub.ClientCount(); got != 1 {
+		t.Fatalf("clients = %d, want 1 after eviction", got)
+	}
+	if got := hubPerIPSlots(hub); got != 1 {
+		t.Fatalf("per-IP slots = %d, want 1 (evicted client released)", got)
+	}
+
+	_ = c2.conn.Close()
+	waitForHubCondition(t, "per-IP slots released after evicted survivor closes", func() bool {
+		return hubPerIPSlots(hub) == 0
+	})
+	_ = c1.conn.Close()
+}
+
+// TestWSHubPerIPSlotsClearedOnClose covers R-B07: hub shutdown drops every
+// per-IP reservation.
+func TestWSHubPerIPSlotsClearedOnClose(t *testing.T) {
+	hub, addr := newWSHubServer(t)
+	origin := "http://" + addr
+
+	_, c1 := wsHandshake(t, addr, origin, "13")
+	if c1 == nil {
+		t.Fatal("first websocket was not upgraded")
+	}
+	_, c2 := wsHandshake(t, addr, origin, "13")
+	if c2 == nil {
+		t.Fatal("second websocket was not upgraded")
+	}
+	if got := hubPerIPSlots(hub); got != 2 {
+		t.Fatalf("per-IP slots = %d, want 2", got)
+	}
+
+	hub.Close()
+	if got := hubPerIPSlots(hub); got != 0 {
+		t.Fatalf("per-IP slots after Close = %d, want 0", got)
+	}
+	if got := hub.ClientCount(); got != 0 {
+		t.Fatalf("clients after Close = %d, want 0", got)
+	}
+
+	_ = c1.conn.Close()
+	_ = c2.conn.Close()
 }

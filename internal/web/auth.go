@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -20,10 +21,30 @@ import (
 )
 
 const (
+	// sessionCookieName is the legacy cookie name. It is still accepted on
+	// reads during the __Host- transition (plan B9).
 	sessionCookieName = "uvnc_session"
-	maxSessions       = 64
-	setupTokenBytes   = 32
+	// secureSessionCookieName is used when secure_cookies is enabled: the
+	// __Host- prefix pins the cookie to the exact origin with path=/ and Secure.
+	secureSessionCookieName = "__Host-uvnc_session"
+	maxSessions             = 64
+	setupTokenBytes         = 32
+
+	// Password policy (plan §4.6). bcrypt only consumes the first 72 bytes,
+	// so a longer password would be silently truncated and must be rejected.
+	minPasswordBytes = 10
+	maxPasswordBytes = 72
+
+	// maxBcryptWaiters bounds the goroutines queued for the single bcrypt slot.
+	maxBcryptWaiters = 8
 )
+
+// bcryptWaitBudget is how long a request may wait for the single bcrypt slot
+// before giving up with ErrBcryptBusy. A short wait lets a legitimate login
+// ride out one in-flight compare instead of being denied, while the bounded
+// waiter pool keeps an attacker from parking goroutines. It is a variable so
+// tests can shorten it.
+var bcryptWaitBudget = 750 * time.Millisecond
 
 // authBcryptCost is the bcrypt work factor used for new password hashes.
 // Tests lower it to keep the race-detector suite fast; production keeps 12.
@@ -38,15 +59,32 @@ var (
 	// or does not match the token printed to stdout/journal at first start.
 	ErrInvalidSetupToken = errors.New("invalid or expired setup token")
 
-	// ErrBcryptBusy is returned when another bcrypt operation is in flight.
-	// The caller should reject the request immediately rather than queueing a
-	// goroutine on a single-core ARMv6 system.
+	// ErrBcryptBusy is returned when another bcrypt operation is in flight and
+	// the bounded wait budget or waiter pool is exhausted. The caller should
+	// reject the request rather than queueing a goroutine forever on a
+	// single-core ARMv6 system.
 	ErrBcryptBusy = errors.New("credential verification is busy")
 
 	// ErrAuthFileBroken is returned when auth.json exists but cannot be parsed.
 	// Setup is hard-disabled in this state; the operator must remove the file
 	// and restart to reset credentials.
 	ErrAuthFileBroken = errors.New("auth.json exists but is invalid")
+
+	// ErrInvalidCurrentPassword is returned when a password change presents
+	// the wrong current password.
+	ErrInvalidCurrentPassword = errors.New("current password is incorrect")
+
+	// ErrAuthNotConfigured is returned when a credential operation runs before
+	// first-run setup completed (or while auth is disabled).
+	ErrAuthNotConfigured = errors.New("administrator credentials are not configured")
+
+	// Password policy errors (plan B5). They are typed so the HTTP layer maps
+	// them to a 400 with a fixed public message and never echoes bcrypt text.
+	ErrWeakPassword           = errors.New("password must be at least 10 bytes")
+	ErrPasswordTooLong        = errors.New("password must be at most 72 bytes")
+	ErrPasswordWhitespace     = errors.New("password must not be all whitespace")
+	ErrPasswordSameAsUsername = errors.New("password must differ from the username")
+	ErrUsernameEmpty          = errors.New("username cannot be empty")
 )
 
 type authState int
@@ -62,6 +100,7 @@ type sessionEntry struct {
 	username  string
 	createdAt time.Time
 	expiresAt time.Time
+	lastSeen  time.Time
 }
 
 type authFilePayload struct {
@@ -81,6 +120,7 @@ type authFilePayload struct {
 //   - Only one bcrypt hash/compare runs at a time; concurrent attempts get 429.
 type AuthManager struct {
 	cfg          *config.Config
+	configPath   string
 	authFilePath string
 
 	mu           sync.RWMutex
@@ -90,24 +130,55 @@ type AuthManager struct {
 	setupToken   string
 	sessions     map[string]sessionEntry
 	setupMu      sync.Mutex
+	passwordMu   sync.Mutex
 	bcryptSem    chan struct{}
+	bcryptQueued chan struct{}
+
+	// idleTimeout, when positive, expires a session that has not been seen
+	// for this long. Zero disables it (default: absolute timeout only).
+	idleTimeout time.Duration
+
+	// setupTokenOut receives the one-time setup token directly. It is never
+	// routed through the slog handler, whose records land in the in-memory
+	// ring served by /api/v1/logs (plan B6).
+	setupTokenOut io.Writer
 }
 
 // NewAuthManager initializes AuthManager and loads or detects credentials.
 func NewAuthManager(cfg *config.Config, configPath string) *AuthManager {
+	return newAuthManagerWithTokenOutput(cfg, configPath, os.Stderr)
+}
+
+// newAuthManagerWithTokenOutput lets tests capture the one-time setup token
+// without going through the slog ring (plan B6).
+func newAuthManagerWithTokenOutput(cfg *config.Config, configPath string, tokenOut io.Writer) *AuthManager {
 	authPath := ""
 	if configPath != "" {
 		authPath = filepath.Join(filepath.Dir(configPath), "auth.json")
 	}
+	if tokenOut == nil {
+		tokenOut = os.Stderr
+	}
 
 	a := &AuthManager{
-		cfg:          cfg,
-		authFilePath: authPath,
-		sessions:     make(map[string]sessionEntry),
-		bcryptSem:    make(chan struct{}, 1),
+		cfg:           cfg,
+		configPath:    configPath,
+		authFilePath:  authPath,
+		sessions:      make(map[string]sessionEntry),
+		bcryptSem:     make(chan struct{}, 1),
+		bcryptQueued:  make(chan struct{}, maxBcryptWaiters),
+		setupTokenOut: tokenOut,
 	}
 	a.initCredentials()
 	return a
+}
+
+// SetSessionIdleTimeout enables idle expiry for sessions. Zero disables it.
+// It is wired from security.session_idle_timeout_minutes by NewServer.
+func (a *AuthManager) SetSessionIdleTimeout(d time.Duration) {
+	a.mu.Lock()
+	a.idleTimeout = d
+	a.mu.Unlock()
 }
 
 func (a *AuthManager) initCredentials() {
@@ -122,6 +193,16 @@ func (a *AuthManager) initCredentials() {
 	if a.authFilePath != "" {
 		data, err := os.ReadFile(a.authFilePath)
 		if err == nil {
+			// B12a: credentials readable by group/others are a security
+			// problem; warn loudly at load (the fix is an operator chmod).
+			if info, statErr := os.Stat(a.authFilePath); statErr == nil {
+				if perm := info.Mode().Perm(); perm&0o077 != 0 {
+					slog.Warn("SECURITY: auth.json is accessible by group or others; expected 0600",
+						"path", a.authFilePath,
+						"mode", fmt.Sprintf("%04o", perm),
+					)
+				}
+			}
 			var payload authFilePayload
 			if json.Unmarshal(data, &payload) == nil && payload.Username != "" && isBcryptHash(payload.PasswordHash) {
 				a.username = payload.Username
@@ -131,6 +212,9 @@ func (a *AuthManager) initCredentials() {
 				// login does not pay for two bcrypt rounds.
 				_ = dummyPasswordHashFor(a.passwordHash)
 				slog.Info("loaded WebUI admin credentials from auth file", "path", a.authFilePath)
+				// auth.json is authoritative: drop any legacy hash left in
+				// config.yaml by an earlier upgrade (plan B12).
+				a.scrubLegacyPasswordHash()
 				return
 			}
 			a.state = authStateBroken
@@ -171,8 +255,14 @@ func (a *AuthManager) initCredentials() {
 		_ = dummyPasswordHashFor(a.passwordHash)
 
 		if a.authFilePath != "" {
-			if err := a.writeAuthFileExclusive(username, hash); err != nil && !errors.Is(err, ErrAlreadyConfigured) {
-				slog.Error("failed to persist config credentials to auth.json", "path", a.authFilePath, "err", err)
+			if err := a.writeAuthFileExclusive(username, hash); err != nil {
+				if !errors.Is(err, ErrAlreadyConfigured) {
+					slog.Error("failed to persist config credentials to auth.json", "path", a.authFilePath, "err", err)
+				}
+			} else {
+				// The credentials now live in auth.json; remove the legacy
+				// plaintext-or-hash value from config.yaml (plan B12).
+				a.scrubLegacyPasswordHash()
 			}
 		}
 		slog.Info("loaded WebUI admin credentials from config", "username", username)
@@ -180,8 +270,9 @@ func (a *AuthManager) initCredentials() {
 	}
 
 	// 3. No credentials anywhere: generate a one-time setup token. The token is
-	// printed to stdout/journal only, never served over HTTP and never written
-	// to disk.
+	// printed directly to stderr/journal (never through the slog handler, whose
+	// records land in the RAM ring served by /api/v1/logs), never served over
+	// HTTP, and never written to disk.
 	token, err := generateSetupToken()
 	if err != nil {
 		a.state = authStateBroken
@@ -190,10 +281,32 @@ func (a *AuthManager) initCredentials() {
 	}
 	a.setupToken = token
 	a.state = authStateSetupRequired
-	slog.Warn("FIRST-RUN SETUP REQUIRED: a one-time token is required to create the administrator account",
-		"setup_token", token,
-		"instructions", "read this line from journalctl -u microvnc-relay or docker logs <container>",
+	if a.setupTokenOut != nil {
+		fmt.Fprintf(a.setupTokenOut, "\n  FIRST-RUN SETUP REQUIRED\n")
+		fmt.Fprintf(a.setupTokenOut, "  One-time setup token: %s\n", token)
+		fmt.Fprintf(a.setupTokenOut, "  Enter it in the WebUI setup dialog (or POST /api/v1/auth/setup).\n")
+		fmt.Fprintf(a.setupTokenOut, "  Read it again from the service journal (journalctl -u microvnc-relay).\n\n")
+	}
+	slog.Warn("FIRST-RUN SETUP REQUIRED: administrator credentials are not configured",
+		"instructions", "use the one-time setup token printed to stderr/journal",
 	)
+}
+
+// scrubLegacyPasswordHash removes security.password_hash from config.yaml
+// once auth.json holds the credentials (plan B12, finding F22). Failures are
+// logged, never fatal: the hash is already safely stored in auth.json.
+func (a *AuthManager) scrubLegacyPasswordHash() {
+	if a.configPath == "" || a.cfg.Security.PasswordHash == "" {
+		return
+	}
+	if err := config.ScrubLegacyPasswordHash(a.configPath); err != nil {
+		slog.Warn("could not scrub legacy security.password_hash from config.yaml",
+			"path", a.configPath, "err", err)
+		return
+	}
+	a.cfg.Security.PasswordHash = ""
+	slog.Info("removed legacy security.password_hash from config.yaml; auth.json is authoritative",
+		"path", a.configPath)
 }
 
 func generateSetupToken() (string, error) {
@@ -202,6 +315,45 @@ func generateSetupToken() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(buf), nil
+}
+
+// validatePassword enforces the shared password policy (plan B5, DEC4):
+// 10-72 bytes, not all whitespace, and different from the username. It returns
+// typed sentinel errors so the HTTP layer can answer 400 with a fixed public
+// message instead of bcrypt's internal text.
+func validatePassword(username, password string) error {
+	if len(password) < minPasswordBytes {
+		return ErrWeakPassword
+	}
+	if len(password) > maxPasswordBytes {
+		return ErrPasswordTooLong
+	}
+	if strings.TrimSpace(password) == "" {
+		return ErrPasswordWhitespace
+	}
+	if strings.EqualFold(strings.TrimSpace(password), strings.TrimSpace(username)) {
+		return ErrPasswordSameAsUsername
+	}
+	return nil
+}
+
+// PasswordPolicyMessage returns the public, user-facing text for a password
+// policy error, or "" when err is not a policy error.
+func PasswordPolicyMessage(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, ErrWeakPassword):
+		return "Password must be at least 10 characters"
+	case errors.Is(err, ErrPasswordTooLong):
+		return "Password must be at most 72 bytes (bcrypt limit)"
+	case errors.Is(err, ErrPasswordWhitespace):
+		return "Password must not be all whitespace"
+	case errors.Is(err, ErrPasswordSameAsUsername):
+		return "Password must differ from the username"
+	default:
+		return ""
+	}
 }
 
 // SetupRequired returns true if initial administrator setup must be completed.
@@ -216,6 +368,13 @@ func (a *AuthManager) AuthBroken() bool {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.cfg.Security.AuthEnabled && a.state == authStateBroken
+}
+
+// CurrentUsername returns the configured administrator username.
+func (a *AuthManager) CurrentUsername() string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.username
 }
 
 // ValidateSetupToken reports whether token matches the current one-time token.
@@ -234,10 +393,10 @@ func (a *AuthManager) ValidateSetupToken(token string) bool {
 func (a *AuthManager) SetAdminCredentials(username, password, setupToken string) error {
 	username = strings.TrimSpace(username)
 	if username == "" {
-		return errors.New("username cannot be empty")
+		return ErrUsernameEmpty
 	}
-	if len(password) < 6 {
-		return errors.New("password must be at least 6 characters")
+	if err := validatePassword(username, password); err != nil {
+		return err
 	}
 	if !a.ValidateSetupToken(setupToken) {
 		return ErrInvalidSetupToken
@@ -344,6 +503,143 @@ func (a *AuthManager) writeAuthFileExclusive(username, passwordHash string) erro
 	return nil
 }
 
+// writeAuthFileAtomic replaces auth.json with a temp file + rename, keeping
+// mode 0600. Used by password changes, where the file already exists.
+func (a *AuthManager) writeAuthFileAtomic(username, passwordHash string) error {
+	if a.authFilePath == "" {
+		return errors.New("auth file path is not configured")
+	}
+
+	payload := authFilePayload{
+		Username:     username,
+		PasswordHash: passwordHash,
+		UpdatedAt:    time.Now(),
+	}
+	data, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal auth payload: %w", err)
+	}
+
+	dir := filepath.Dir(a.authFilePath)
+	if err := os.MkdirAll(dir, 0750); err != nil {
+		return fmt.Errorf("create auth directory: %w", err)
+	}
+
+	tmp, err := os.CreateTemp(dir, "auth-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temporary auth file: %w", err)
+	}
+	tmpName := tmp.Name()
+	removeOnError := true
+	defer func() {
+		if removeOnError {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temporary auth file: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temporary auth file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temporary auth file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temporary auth file: %w", err)
+	}
+	if err := os.Rename(tmpName, a.authFilePath); err != nil {
+		return fmt.Errorf("replace auth file: %w", err)
+	}
+
+	removeOnError = false
+	return nil
+}
+
+// ChangePassword verifies the current password and replaces it with a
+// policy-checked new one, rewriting auth.json atomically. The caller is
+// responsible for revoking other sessions (see RevokeOtherSessions).
+func (a *AuthManager) ChangePassword(currentPassword, newPassword string) error {
+	if !a.cfg.Security.AuthEnabled {
+		return ErrAuthNotConfigured
+	}
+
+	// Serialize changes so two concurrent requests cannot both verify the
+	// old password and then race the file rewrite (last writer wins).
+	a.passwordMu.Lock()
+	defer a.passwordMu.Unlock()
+
+	a.mu.RLock()
+	state := a.state
+	username := a.username
+	storedHash := a.passwordHash
+	a.mu.RUnlock()
+
+	if state == authStateBroken {
+		return ErrAuthFileBroken
+	}
+	if state != authStateReady || storedHash == "" {
+		return ErrAuthNotConfigured
+	}
+	if err := validatePassword(username, newPassword); err != nil {
+		return err
+	}
+
+	// Verify the current password with exactly one bcrypt compare.
+	if err := a.acquireBcrypt(); err != nil {
+		return err
+	}
+	verifyErr := bcrypt.CompareHashAndPassword([]byte(storedHash), []byte(currentPassword))
+	a.releaseBcrypt()
+	if verifyErr != nil {
+		return ErrInvalidCurrentPassword
+	}
+
+	// Hash the new password outside the state lock.
+	if err := a.acquireBcrypt(); err != nil {
+		return err
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), authBcryptCost)
+	a.releaseBcrypt()
+	if err != nil {
+		return fmt.Errorf("hash new password: %w", err)
+	}
+
+	if err := a.writeAuthFileAtomic(username, string(hash)); err != nil {
+		return err
+	}
+
+	a.mu.Lock()
+	a.passwordHash = string(hash)
+	a.mu.Unlock()
+
+	// Refresh the timing equalizer for the new cost.
+	_ = dummyPasswordHashFor(string(hash))
+
+	slog.Info("WebUI administrator password changed", "username", username)
+	return nil
+}
+
+// RevokeOtherSessions invalidates every session except keepToken and returns
+// how many were revoked. Used after a password change so stolen sessions die
+// while the current browser stays logged in.
+func (a *AuthManager) RevokeOtherSessions(keepToken string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	revoked := 0
+	for token := range a.sessions {
+		if token != keepToken {
+			delete(a.sessions, token)
+			revoked++
+		}
+	}
+	return revoked
+}
+
 // dummyHashCache caches throwaway bcrypt hashes per cost. Comparing against a
 // dummy hash when the username does not match keeps a failed login at one
 // bcrypt round either way, so the response time does not reveal whether an
@@ -424,10 +720,31 @@ func (a *AuthManager) VerifyCredentials(username, password string) (bool, error)
 }
 
 func (a *AuthManager) acquireBcrypt() error {
+	// Fast path: the slot is free.
 	select {
 	case a.bcryptSem <- struct{}{}:
 		return nil
 	default:
+	}
+
+	// Bounded wait: join a small waiter pool, then wait at most
+	// bcryptWaitBudget for the slot. This keeps a legitimate login from
+	// being denied while one compare is in flight without letting an
+	// attacker park unbounded goroutines.
+	select {
+	case a.bcryptQueued <- struct{}{}:
+	default:
+		return ErrBcryptBusy
+	}
+	defer func() { <-a.bcryptQueued }()
+
+	timer := time.NewTimer(bcryptWaitBudget)
+	defer timer.Stop()
+
+	select {
+	case a.bcryptSem <- struct{}{}:
+		return nil
+	case <-timer.C:
 		return ErrBcryptBusy
 	}
 }
@@ -483,12 +800,15 @@ func (a *AuthManager) CreateSession(username string) (string, error) {
 		username:  username,
 		createdAt: now,
 		expiresAt: now.Add(time.Duration(timeoutMin) * time.Minute),
+		lastSeen:  now,
 	}
 
 	return token, nil
 }
 
-// ValidateSession verifies if the session token is valid and active.
+// ValidateSession verifies if the session token is valid and active. When an
+// idle timeout is configured, the session expires after a period without use
+// and lastSeen slides forward on every validation.
 func (a *AuthManager) ValidateSession(token string) bool {
 	if !a.cfg.Security.AuthEnabled {
 		return true
@@ -497,20 +817,32 @@ func (a *AuthManager) ValidateSession(token string) bool {
 		return false
 	}
 
+	now := time.Now()
+
 	a.mu.RLock()
 	state := a.state
 	s, ok := a.sessions[token]
+	idleTimeout := a.idleTimeout
 	a.mu.RUnlock()
 
 	if state != authStateReady || !ok {
 		return false
 	}
 
-	if time.Now().After(s.expiresAt) {
+	if now.After(s.expiresAt) || (idleTimeout > 0 && now.Sub(s.lastSeen) > idleTimeout) {
 		a.mu.Lock()
 		delete(a.sessions, token)
 		a.mu.Unlock()
 		return false
+	}
+
+	if idleTimeout > 0 {
+		a.mu.Lock()
+		if cur, still := a.sessions[token]; still {
+			cur.lastSeen = now
+			a.sessions[token] = cur
+		}
+		a.mu.Unlock()
 	}
 
 	return true
@@ -543,7 +875,7 @@ func (a *AuthManager) RequireAuth(next http.Handler) http.Handler {
 			return
 		}
 
-		cookie, err := r.Cookie(sessionCookieName)
+		cookie, err := a.sessionCookie(r)
 		if err != nil || !a.ValidateSession(cookie.Value) {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
@@ -553,6 +885,35 @@ func (a *AuthManager) RequireAuth(next http.Handler) http.Handler {
 	})
 }
 
+// ActiveSessionCookieName returns the cookie name written on login: the
+// __Host- prefixed name when secure cookies are enabled, else the legacy name.
+func (a *AuthManager) ActiveSessionCookieName() string {
+	if a.cfg.Security.SecureCookies {
+		return secureSessionCookieName
+	}
+	return sessionCookieName
+}
+
+// sessionCookieCandidates lists the names accepted on reads, active name
+// first. During the __Host- transition the legacy cookie is still honoured so
+// existing sessions survive an upgrade.
+func (a *AuthManager) sessionCookieCandidates() []string {
+	if a.cfg.Security.SecureCookies {
+		return []string{secureSessionCookieName, sessionCookieName}
+	}
+	return []string{sessionCookieName, secureSessionCookieName}
+}
+
+// sessionCookie finds the first non-empty session cookie on the request.
+func (a *AuthManager) sessionCookie(r *http.Request) (*http.Cookie, error) {
+	for _, name := range a.sessionCookieCandidates() {
+		if c, err := r.Cookie(name); err == nil && c.Value != "" {
+			return c, nil
+		}
+	}
+	return nil, http.ErrNoCookie
+}
+
 // SetSessionCookie writes the HTTP-only session cookie to the response.
 func (a *AuthManager) SetSessionCookie(w http.ResponseWriter, token string) {
 	timeoutMin := a.cfg.Security.SessionTimeoutMinutes
@@ -560,26 +921,32 @@ func (a *AuthManager) SetSessionCookie(w http.ResponseWriter, token string) {
 		timeoutMin = 1440
 	}
 	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
+		Name:     a.ActiveSessionCookieName(),
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
 		Secure:   a.cfg.Security.SecureCookies,
-		SameSite: http.SameSiteLaxMode,
+		SameSite: http.SameSiteStrictMode,
 		MaxAge:   timeoutMin * 60,
+		Expires:  time.Now().Add(time.Duration(timeoutMin) * time.Minute),
 	})
 }
 
-// ClearSessionCookie clears the session cookie.
+// ClearSessionCookie clears both session cookie names so a logout works
+// during the __Host- transition regardless of which one the browser holds.
 func (a *AuthManager) ClearSessionCookie(w http.ResponseWriter) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    "",
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   a.cfg.Security.SecureCookies,
-		MaxAge:   -1,
-	})
+	for _, name := range []string{sessionCookieName, secureSessionCookieName} {
+		http.SetCookie(w, &http.Cookie{
+			Name:     name,
+			Value:    "",
+			Path:     "/",
+			HttpOnly: true,
+			Secure:   name == secureSessionCookieName || a.cfg.Security.SecureCookies,
+			SameSite: http.SameSiteStrictMode,
+			MaxAge:   -1,
+			Expires:  time.Unix(1, 0),
+		})
+	}
 }
 
 func isBcryptHash(s string) bool {

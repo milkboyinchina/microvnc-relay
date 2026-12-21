@@ -46,9 +46,20 @@ type SecurityConfig struct {
 	Username              string `yaml:"username"`
 	PasswordHash          string `yaml:"password_hash"`
 	SessionTimeoutMinutes int    `yaml:"session_timeout_minutes"`
+	// SessionIdleTimeoutMinutes enables sliding idle expiry for WebUI
+	// sessions (plan B9): a session unused for this long is rejected even
+	// before its absolute session_timeout_minutes expiry. Zero (the default)
+	// disables idle expiry. Optional key with a safe default (DEC14).
+	SessionIdleTimeoutMinutes int `yaml:"session_idle_timeout_minutes"`
 	// SecureCookies sets the Secure attribute on session cookies. Enable
 	// when the WebUI is served over HTTPS (reverse proxy or overlay TLS).
 	SecureCookies bool `yaml:"secure_cookies"`
+	// AllowInsecureBind is the explicit opt-out for the B4 startup refusal
+	// (findings F15/F28, decision DEC3). It permits the combination
+	// auth_enabled: false + non-loopback server.web_bind + access_control
+	// disabled. Default false: the insecure combination must be an explicit,
+	// deliberate operator choice (DEC14: optional key, safe default).
+	AllowInsecureBind bool `yaml:"allow_insecure_bind"`
 }
 
 // AccessControlConfig manages CIDR-based client IP filtering.
@@ -255,6 +266,28 @@ func DefaultConfig() *Config {
 	}
 }
 
+// ExpectedConfigMode is the expected permission mode for config.yaml: it can
+// hold a legacy security.password_hash, so it is treated as a secret.
+const ExpectedConfigMode os.FileMode = 0o600
+
+// checkConfigFileMode warns when config.yaml is group/world-readable (plan
+// B12, finding F22). Unlike targets.yaml it is never chmodded: the operator
+// owns the file and may have deliberate read-only or orchestration-managed
+// permissions.
+func checkConfigFileMode(path string) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return // unreadable path: Load reports the read error
+	}
+	mode := info.Mode().Perm()
+	if mode&0o077 == 0 {
+		return // owner-only: expected
+	}
+	fmt.Fprintf(warnWriter,
+		"warning: config file %s has permissive mode %04o (group/world-readable); expected %04o owner-only\n",
+		path, mode, ExpectedConfigMode)
+}
+
 // Load reads and parses a YAML configuration file from the specified path.
 func Load(path string) (*Config, error) {
 	cfg := DefaultConfig()
@@ -263,6 +296,8 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read config file: %w", err)
 	}
+
+	checkConfigFileMode(path)
 
 	if err := decodeConfigStrict(path, data, cfg); err != nil {
 		return nil, err
@@ -587,6 +622,79 @@ func (c *Config) IsIPAllowed(ip net.IP) bool {
 	return false
 }
 
+// EvaluateWebUIExposure checks the WebUI exposure posture (plan B4, findings
+// F15/F28) and returns operator warnings plus a refusal error for the one
+// combination that must not run: authentication disabled AND a non-loopback
+// server.web_bind AND access control disabled — unless
+// security.allow_insecure_bind is explicitly true (DEC3 keeps the 0.0.0.0
+// example bind for headless devices but makes the fully insecure combination
+// an opt-in choice).
+//
+// Warnings are returned even when the config is allowed to start; the caller
+// (main) logs them through slog. A non-nil refusal means "do not start".
+func (c *Config) EvaluateWebUIExposure() ([]string, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	if !c.Features.WebUIEnabled {
+		// Headless Pure Relay mode: no WebUI, no exposure to assess.
+		return nil, nil
+	}
+
+	var warnings []string
+	authDisabled := !c.Security.AuthEnabled
+	nonLoopback := !webBindIsLoopback(c.Server.WebBind)
+	aclDisabled := !c.AccessControl.Enabled
+
+	if authDisabled {
+		warnings = append(warnings,
+			"security.auth_enabled is false: the WebUI, REST API and WebSocket hub accept unauthenticated connections")
+	}
+	if nonLoopback {
+		warnings = append(warnings, fmt.Sprintf(
+			"server.web_bind %q exposes the WebUI on a non-loopback interface; restrict access_control.allowed_subnets or bind to a loopback/overlay address",
+			c.Server.WebBind))
+	}
+
+	if authDisabled && nonLoopback && aclDisabled {
+		if c.Security.AllowInsecureBind {
+			warnings = append(warnings,
+				"security.allow_insecure_bind is true: running without auth, on a non-loopback bind, with no access control is an explicit operator choice")
+		} else {
+			return warnings, errors.New(
+				"refusing to start: security.auth_enabled is false while server.web_bind is non-loopback and access_control is disabled; enable auth or access control, or set security.allow_insecure_bind: true on a trusted network only")
+		}
+	}
+
+	// F28: credentials must not cross an unencrypted non-loopback link.
+	if !authDisabled && nonLoopback && !c.Security.SecureCookies {
+		warnings = append(warnings, fmt.Sprintf(
+			"credentials cross an unencrypted non-loopback link (server.web_bind %q, security.secure_cookies is false); serve the WebUI over HTTPS or enable secure_cookies",
+			c.Server.WebBind))
+	}
+
+	return warnings, nil
+}
+
+// webBindIsLoopback reports whether a web_bind host is loopback. An empty
+// host (":8080", all interfaces), a public IP, or a resolvable hostname is
+// treated as non-loopback; malformed binds are rejected by Validate before
+// this runs.
+func webBindIsLoopback(bind string) bool {
+	host, _, err := net.SplitHostPort(bind)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback()
+}
+
 // Save writes the current configuration to disk atomically using a temporary file.
 func (c *Config) Save(path string) error {
 	c.mu.RLock()
@@ -633,6 +741,118 @@ func (c *Config) Save(path string) error {
 	}
 
 	return nil
+}
+
+// ScrubLegacyPasswordHash removes security.password_hash from the config file
+// on disk once credentials have been migrated to auth.json (plan B12,
+// finding F22). It edits the YAML node tree so comments and unrelated keys are
+// preserved, and replaces the file atomically with its existing mode. A
+// missing file or absent key is a no-op.
+func ScrubLegacyPasswordHash(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return fmt.Errorf("parse config yaml %s: %w", path, err)
+	}
+	if !removeYAMLMappingKey(&doc, "security", "password_hash") {
+		return nil
+	}
+
+	out, err := marshalYAMLNode(&doc)
+	if err != nil {
+		return fmt.Errorf("marshal config yaml: %w", err)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+
+	dir := filepath.Dir(path)
+	tmpFile, err := os.CreateTemp(dir, "config-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temporary config file: %w", err)
+	}
+	tmpName := tmpFile.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+
+	if _, err := tmpFile.Write(out); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("write temp config: %w", err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("sync temp config: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close temp config: %w", err)
+	}
+	if err := os.Chmod(tmpName, info.Mode().Perm()); err != nil {
+		return fmt.Errorf("chmod temp config: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("atomic rename config: %w", err)
+	}
+	return nil
+}
+
+// marshalYAMLNode encodes a YAML node tree with the repository's 2-space
+// indentation style.
+func marshalYAMLNode(doc *yaml.Node) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(doc); err != nil {
+		return nil, err
+	}
+	if err := enc.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// removeYAMLMappingKey deletes a nested mapping key from a YAML document node
+// and reports whether it existed.
+func removeYAMLMappingKey(doc *yaml.Node, path ...string) bool {
+	node := doc
+	if node.Kind == yaml.DocumentNode {
+		if len(node.Content) == 0 {
+			return false
+		}
+		node = node.Content[0]
+	}
+	for depth, key := range path {
+		if node.Kind != yaml.MappingNode {
+			return false
+		}
+		found := false
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			if node.Content[i].Value != key {
+				continue
+			}
+			if depth == len(path)-1 {
+				node.Content = append(node.Content[:i], node.Content[i+2:]...)
+				return true
+			}
+			node = node.Content[i+1]
+			found = true
+			break
+		}
+		if !found {
+			return false
+		}
+	}
+	return false
 }
 
 // FindDevice returns a copy of the registered device matching the given ID.

@@ -547,7 +547,7 @@ logging:
 	// Values within the ceiling must not warn.
 	buf.Reset()
 	inRangePath := filepath.Join(dir, "in-range.yaml")
-	if err := os.WriteFile(inRangePath, []byte("logging:\n  in_memory_buffer_lines: 500\n"), 0640); err != nil {
+	if err := os.WriteFile(inRangePath, []byte("logging:\n  in_memory_buffer_lines: 500\n"), 0600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 	if _, err := Load(inRangePath); err != nil {
@@ -555,6 +555,94 @@ logging:
 	}
 	if buf.Len() != 0 {
 		t.Errorf("expected no warning for an in-range value, got %q", buf.String())
+	}
+}
+
+// TestLoadWarnsOnPermissiveConfigMode covers R-B02: config.yaml may hold a
+// legacy password hash, so group/world-readable modes are reported.
+func TestLoadWarnsOnPermissiveConfigMode(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte("server:\n  web_bind: \"127.0.0.1:8080\"\n"), 0640); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	if err := os.Chmod(configPath, 0640); err != nil {
+		t.Fatalf("chmod config: %v", err)
+	}
+
+	orig := warnWriter
+	var buf bytes.Buffer
+	warnWriter = &buf
+	defer func() { warnWriter = orig }()
+
+	if _, err := Load(configPath); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "config file") || !strings.Contains(out, "0640") {
+		t.Errorf("expected a permissive-mode warning naming 0640, got %q", out)
+	}
+
+	// An owner-only config must stay silent.
+	buf.Reset()
+	if err := os.Chmod(configPath, 0600); err != nil {
+		t.Fatalf("chmod config: %v", err)
+	}
+	if _, err := Load(configPath); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("expected no warning for an owner-only config, got %q", buf.String())
+	}
+}
+
+// TestScrubLegacyPasswordHash covers R-B02: removing the legacy
+// security.password_hash keeps the rest of the document (including comments)
+// and the file mode.
+func TestScrubLegacyPasswordHash(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	original := `# operator comment
+server:
+  web_bind: "127.0.0.1:8080"
+security:
+  auth_enabled: true
+  password_hash: "$2a$04$example"
+  session_timeout_minutes: 60
+`
+	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	if err := ScrubLegacyPasswordHash(path); err != nil {
+		t.Fatalf("ScrubLegacyPasswordHash: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+	if strings.Contains(string(data), "password_hash") {
+		t.Errorf("password_hash still present: %s", data)
+	}
+	for _, keep := range []string{"# operator comment", "web_bind", "auth_enabled", "session_timeout_minutes"} {
+		if !strings.Contains(string(data), keep) {
+			t.Errorf("scrub dropped %q: %s", keep, data)
+		}
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat config: %v", err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Errorf("mode = %04o; want 0600 preserved", info.Mode().Perm())
+	}
+
+	// Idempotent when the key is absent, and a no-op for a missing file.
+	if err := ScrubLegacyPasswordHash(path); err != nil {
+		t.Fatalf("second scrub: %v", err)
+	}
+	if err := ScrubLegacyPasswordHash(filepath.Join(dir, "missing.yaml")); err != nil {
+		t.Fatalf("missing file scrub: %v", err)
 	}
 }
 
@@ -852,5 +940,185 @@ connection_limits:
 	}
 	if reloaded.ConnectionLimits.MaxDevices != 100 || reloaded.ConnectionLimits.Mode2ServerWaitTimeoutSec != 45 {
 		t.Errorf("round trip lost new keys: %+v", reloaded.ConnectionLimits)
+	}
+}
+
+// TestWebBindIsLoopback covers the host classification used by the B4
+// exposure check: loopback literals are loopback, everything else (including
+// an empty host meaning "all interfaces") is not.
+func TestWebBindIsLoopback(t *testing.T) {
+	tests := []struct {
+		bind string
+		want bool
+	}{
+		{"127.0.0.1:8080", true},
+		{"[::1]:8080", true},
+		{"localhost:8080", true},
+		{"LOCALHOST:8080", true},
+		{"0.0.0.0:8080", false},
+		{":8080", false}, // empty host binds all interfaces
+		{"100.64.0.1:8080", false},
+		{"192.168.1.10:8080", false},
+		{"relay.example.com:8080", false}, // hostname is not provably loopback
+		{"not-a-bind", false},             // malformed: Validate rejects it earlier
+	}
+	for _, tc := range tests {
+		if got := webBindIsLoopback(tc.bind); got != tc.want {
+			t.Errorf("webBindIsLoopback(%q) = %v; want %v", tc.bind, got, tc.want)
+		}
+	}
+}
+
+// TestEvaluateWebUIExposure covers B4 (findings F15/F28): warnings for auth
+// disabled and non-loopback binds, the F28 cleartext-credentials warning,
+// and the refusal for auth disabled + non-loopback + ACL disabled unless
+// security.allow_insecure_bind is explicitly true.
+func TestEvaluateWebUIExposure(t *testing.T) {
+	t.Run("default config warns non-loopback and cleartext credentials", func(t *testing.T) {
+		cfg := DefaultConfig() // auth on, 0.0.0.0:8080, secure_cookies false
+		warnings, refusal := cfg.EvaluateWebUIExposure()
+		if refusal != nil {
+			t.Fatalf("unexpected refusal: %v", refusal)
+		}
+		joined := strings.Join(warnings, "\n")
+		if !strings.Contains(joined, "non-loopback") {
+			t.Errorf("expected non-loopback warning, got %v", warnings)
+		}
+		if !strings.Contains(joined, "unencrypted") {
+			t.Errorf("expected F28 cleartext-credentials warning, got %v", warnings)
+		}
+		if strings.Contains(joined, "auth_enabled is false") {
+			t.Errorf("no auth warning expected with auth enabled, got %v", warnings)
+		}
+	})
+
+	t.Run("loopback bind with auth on is silent", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Server.WebBind = "127.0.0.1:8080"
+		warnings, refusal := cfg.EvaluateWebUIExposure()
+		if refusal != nil {
+			t.Fatalf("unexpected refusal: %v", refusal)
+		}
+		if len(warnings) != 0 {
+			t.Errorf("expected no warnings for loopback+auth, got %v", warnings)
+		}
+	})
+
+	t.Run("auth disabled on loopback warns but runs", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Server.WebBind = "127.0.0.1:8080"
+		cfg.Security.AuthEnabled = false
+		cfg.AccessControl.Enabled = false
+		warnings, refusal := cfg.EvaluateWebUIExposure()
+		if refusal != nil {
+			t.Fatalf("loopback bind must not be refused: %v", refusal)
+		}
+		if len(warnings) != 1 || !strings.Contains(warnings[0], "auth_enabled is false") {
+			t.Errorf("expected a single auth warning, got %v", warnings)
+		}
+	})
+
+	t.Run("fully insecure combination is refused", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Server.WebBind = "0.0.0.0:8080"
+		cfg.Security.AuthEnabled = false
+		cfg.AccessControl.Enabled = false
+		warnings, refusal := cfg.EvaluateWebUIExposure()
+		if refusal == nil {
+			t.Fatal("expected refusal for auth off + non-loopback + ACL off")
+		}
+		if !strings.Contains(refusal.Error(), "allow_insecure_bind") {
+			t.Errorf("refusal should name the override key, got %q", refusal)
+		}
+		if len(warnings) == 0 {
+			t.Errorf("expected warnings alongside the refusal, got none")
+		}
+	})
+
+	t.Run("allow_insecure_bind overrides the refusal", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Server.WebBind = "0.0.0.0:8080"
+		cfg.Security.AuthEnabled = false
+		cfg.AccessControl.Enabled = false
+		cfg.Security.AllowInsecureBind = true
+		warnings, refusal := cfg.EvaluateWebUIExposure()
+		if refusal != nil {
+			t.Fatalf("allow_insecure_bind must permit the combination: %v", refusal)
+		}
+		joined := strings.Join(warnings, "\n")
+		if !strings.Contains(joined, "allow_insecure_bind is true") {
+			t.Errorf("expected an explicit opt-out warning, got %v", warnings)
+		}
+	})
+
+	t.Run("ACL enabled prevents the refusal", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Server.WebBind = "0.0.0.0:8080"
+		cfg.Security.AuthEnabled = false
+		cfg.AccessControl.Enabled = true
+		cfg.AccessControl.AllowedSubnets = []string{"192.168.0.0/16"}
+		warnings, refusal := cfg.EvaluateWebUIExposure()
+		if refusal != nil {
+			t.Fatalf("ACL enabled must prevent refusal: %v", refusal)
+		}
+		if len(warnings) == 0 {
+			t.Errorf("expected auth/non-loopback warnings, got none")
+		}
+	})
+
+	t.Run("headless mode is never assessed", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Features.WebUIEnabled = false
+		cfg.Server.WebBind = "0.0.0.0:8080"
+		cfg.Security.AuthEnabled = false
+		cfg.AccessControl.Enabled = false
+		warnings, refusal := cfg.EvaluateWebUIExposure()
+		if refusal != nil || len(warnings) != 0 {
+			t.Errorf("headless mode must be silent, got warnings=%v refusal=%v", warnings, refusal)
+		}
+	})
+}
+
+// TestAllowInsecureBindRoundTrip ensures the new optional key decodes from
+// YAML and survives Save/Load under strict decoding (DEC14: optional with a
+// safe false default).
+func TestAllowInsecureBindRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+
+	// Absent key -> false default.
+	plainPath := filepath.Join(dir, "plain.yaml")
+	if err := os.WriteFile(plainPath, []byte("server:\n  web_bind: \"127.0.0.1:8080\"\n"), 0640); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := Load(plainPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Security.AllowInsecureBind {
+		t.Error("allow_insecure_bind must default to false")
+	}
+
+	// Present key -> decoded and round-tripped.
+	setPath := filepath.Join(dir, "set.yaml")
+	if err := os.WriteFile(setPath, []byte("security:\n  allow_insecure_bind: true\n"), 0640); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg2, err := Load(setPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg2.Security.AllowInsecureBind {
+		t.Error("allow_insecure_bind: true did not decode")
+	}
+	outPath := filepath.Join(dir, "out", "config.yaml")
+	if err := cfg2.Save(outPath); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	reloaded, err := Load(outPath)
+	if err != nil {
+		t.Fatalf("Load after Save: %v", err)
+	}
+	if !reloaded.Security.AllowInsecureBind {
+		t.Error("allow_insecure_bind lost across Save/Load")
 	}
 }

@@ -34,6 +34,63 @@
   const elSetupForm = document.getElementById('setup-form');
   const elSetupError = document.getElementById('setup-error');
   const elBtnLogout = document.getElementById('btn-logout');
+  const elBtnAccount = document.getElementById('btn-account');
+  const elPasswordModal = document.getElementById('password-modal');
+  const elPasswordForm = document.getElementById('password-form');
+  const elPasswordError = document.getElementById('password-error');
+  const elAuthDisabledBanner = document.getElementById('auth-disabled-banner');
+  const elAuthBannerTitle = document.getElementById('auth-banner-title');
+  const elAuthDisabledDetail = document.getElementById('auth-disabled-detail');
+
+  // Authentication-disabled posture: warn in the UI, and warn harder when the
+  // dashboard is reachable from the network rather than loopback (plan B4b).
+  // With auth enabled, warn about credentials crossing a cleartext
+  // non-loopback link (F28), mirroring config.EvaluateWebUIExposure.
+  function isLoopbackHost() {
+    const host = window.location.hostname;
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+  }
+
+  function updateAuthPosture(authEnabled, secureCookies) {
+    if (!elAuthDisabledBanner) return;
+    const loopback = isLoopbackHost();
+    if (authEnabled) {
+      if (!loopback && !secureCookies) {
+        elAuthDisabledBanner.style.display = 'block';
+        elAuthDisabledBanner.className = 'banner danger';
+        if (elAuthBannerTitle) elAuthBannerTitle.textContent = 'Credentials are sent in cleartext.';
+        if (elAuthDisabledDetail) {
+          elAuthDisabledDetail.textContent =
+            'This dashboard is reachable from the network over plain HTTP. ' +
+            'Enable security.secure_cookies and serve the WebUI over HTTPS.';
+        }
+        return;
+      }
+      elAuthDisabledBanner.style.display = 'none';
+      return;
+    }
+    elAuthDisabledBanner.style.display = 'block';
+    if (elAuthBannerTitle) elAuthBannerTitle.textContent = 'Authentication is disabled.';
+    if (loopback) {
+      elAuthDisabledBanner.className = 'banner warning';
+      if (elAuthDisabledDetail) {
+        elAuthDisabledDetail.textContent = 'Anyone who can reach this port has full control of the relay.';
+      }
+    } else {
+      elAuthDisabledBanner.className = 'banner danger';
+      if (elAuthDisabledDetail) {
+        elAuthDisabledDetail.textContent =
+          'This dashboard is reachable from the network and every client has full control. ' +
+          'Enable security.auth_enabled or restrict access_control.allowed_subnets.';
+      }
+    }
+  }
+
+  // The server enforces a 10-72 byte password policy (bcrypt's 72-byte
+  // limit), so count UTF-8 bytes rather than UTF-16 code units.
+  function passwordByteLength(value) {
+    return new TextEncoder().encode(value).length;
+  }
 
   // Formatting Utilities
   function formatBytes(bytes) {
@@ -111,8 +168,10 @@
 
         if (elSetupModal) elSetupModal.style.display = 'none';
 
+        updateAuthPosture(data.auth_enabled, data.secure_cookies);
         if (data.auth_enabled) {
           if (elBtnLogout) elBtnLogout.style.display = data.authenticated ? 'inline-flex' : 'none';
+          if (elBtnAccount) elBtnAccount.style.display = data.authenticated ? 'inline-flex' : 'none';
           if (!data.authenticated) {
             if (elLoginModal) elLoginModal.style.display = 'flex';
             return false;
@@ -146,8 +205,12 @@
         showSetupError('Username is required');
         return;
       }
-      if (pass.length < 6) {
-        showSetupError('Password must be at least 6 characters');
+      if (passwordByteLength(pass) < 10) {
+        showSetupError('Password must be at least 10 bytes');
+        return;
+      }
+      if (passwordByteLength(pass) > 72) {
+        showSetupError('Password must be at most 72 bytes');
         return;
       }
       if (pass !== confirmPass) {
@@ -164,6 +227,7 @@
         if (res.ok) {
           if (elSetupModal) elSetupModal.style.display = 'none';
           if (elBtnLogout) elBtnLogout.style.display = 'inline-flex';
+          if (elBtnAccount) elBtnAccount.style.display = 'inline-flex';
           initWebSocket();
           fetchDevices();
           fetchLogs();
@@ -200,6 +264,7 @@
         if (res.ok) {
           if (elLoginModal) elLoginModal.style.display = 'none';
           if (elBtnLogout) elBtnLogout.style.display = 'inline-flex';
+          if (elBtnAccount) elBtnAccount.style.display = 'inline-flex';
           initWebSocket();
           fetchDevices();
           fetchLogs();
@@ -224,6 +289,77 @@
       await fetch('/api/v1/logout', { method: 'POST' });
       window.location.reload();
     });
+  }
+
+  // Account / Change Password Modal (plan B5)
+  function closePasswordModal() {
+    if (elPasswordModal) elPasswordModal.style.display = 'none';
+    if (elPasswordForm) elPasswordForm.reset();
+    if (elPasswordError) elPasswordError.style.display = 'none';
+  }
+
+  if (elBtnAccount) {
+    elBtnAccount.addEventListener('click', () => {
+      if (elPasswordModal) elPasswordModal.style.display = 'flex';
+      const current = document.getElementById('password-current');
+      if (current) current.focus();
+    });
+  }
+  const btnPasswordClose = document.getElementById('password-modal-close');
+  if (btnPasswordClose) btnPasswordClose.onclick = closePasswordModal;
+  const btnPasswordCancel = document.getElementById('password-cancel');
+  if (btnPasswordCancel) btnPasswordCancel.onclick = closePasswordModal;
+
+  if (elPasswordForm) {
+    elPasswordForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (elPasswordError) elPasswordError.style.display = 'none';
+
+      const current = document.getElementById('password-current').value;
+      const next = document.getElementById('password-new').value;
+      const confirm = document.getElementById('password-confirm').value;
+
+      if (passwordByteLength(next) < 10) {
+        showPasswordError('New password must be at least 10 bytes');
+        return;
+      }
+      if (passwordByteLength(next) > 72) {
+        showPasswordError('New password must be at most 72 bytes');
+        return;
+      }
+      if (next !== confirm) {
+        showPasswordError('New passwords do not match');
+        return;
+      }
+
+      const submit = document.getElementById('password-submit');
+      if (submit) submit.disabled = true;
+      try {
+        const res = await fetch('/api/v1/auth/password', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ current_password: current, new_password: next })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) {
+          closePasswordModal();
+          showToast(`✓ Password updated${data.revoked_sessions ? `; ${data.revoked_sessions} other session(s) signed out` : ''}`, 'success');
+        } else {
+          showPasswordError(data.error || 'Password change failed');
+        }
+      } catch (err) {
+        showPasswordError(`Network error: ${err.message}`);
+      } finally {
+        if (submit) submit.disabled = false;
+      }
+    });
+  }
+
+  function showPasswordError(msg) {
+    if (elPasswordError) {
+      elPasswordError.textContent = msg;
+      elPasswordError.style.display = 'block';
+    }
   }
 
   // WebSocket Telemetry Connection

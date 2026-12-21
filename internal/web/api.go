@@ -11,7 +11,9 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/milkboyinchina/microvnc-relay/internal/config"
 	"github.com/milkboyinchina/microvnc-relay/internal/logger"
@@ -34,11 +36,18 @@ type APIHandler struct {
 	admission        *proxy.AdmissionController
 	version          string
 	limiter          *LoginRateLimiter
+	audit            *auditRing
+	connStatsGetter  func() ConnStats
 }
 
 // SetAdmissionController attaches the shared session admission controller.
 func (a *APIHandler) SetAdmissionController(admission *proxy.AdmissionController) {
 	a.admission = admission
+}
+
+// SetConnStatsGetter attaches the HTTP connection-limiter snapshot used by metrics.
+func (a *APIHandler) SetConnStatsGetter(fn func() ConnStats) {
+	a.connStatsGetter = fn
 }
 
 // NewAPIHandler initializes the API router and telemetry hub.
@@ -65,6 +74,7 @@ func NewAPIHandler(
 		mode1Reloader: mode1Reloader,
 		version:       version,
 		limiter:       NewLoginRateLimiter(),
+		audit:         newAuditRing(),
 	}
 }
 
@@ -81,6 +91,8 @@ func (a *APIHandler) RegisterRoutes(mux *http.ServeMux) {
 		return a.auth.RequireAuth(h)
 	}
 
+	mux.Handle("POST /api/v1/auth/password", wrap(a.handlePasswordChange))
+	mux.Handle("GET /api/v1/audit", wrap(a.handleAudit))
 	mux.Handle("/api/v1/devices", wrap(a.handleDevices))
 	// Method/path patterns make {id} exactly one URL-safe segment; anything
 	// else under /devices/ falls through to the JSON fallback below instead of
@@ -108,15 +120,18 @@ func (a *APIHandler) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cookie, err := r.Cookie(sessionCookieName)
+	cookie, err := a.auth.sessionCookie(r)
 	authenticated := !a.cfg.Security.AuthEnabled || (err == nil && a.auth.ValidateSession(cookie.Value))
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"auth_enabled":   a.cfg.Security.AuthEnabled,
-		"authenticated":  authenticated,
-		"setup_required": a.auth.SetupRequired(),
-		"auth_broken":    a.auth.AuthBroken(),
-		"version":        a.version,
+		"auth_enabled":       a.cfg.Security.AuthEnabled,
+		"authenticated":      authenticated,
+		"setup_required":     a.auth.SetupRequired(),
+		"auth_broken":        a.auth.AuthBroken(),
+		"secure_cookies":     a.cfg.Security.SecureCookies,
+		"version":            a.version,
+		"password_min_bytes": minPasswordBytes,
+		"password_max_bytes": maxPasswordBytes,
 	})
 }
 
@@ -135,25 +150,6 @@ func (a *APIHandler) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	clientIP := ExtractClientIP(r)
-	if locked, remaining, delay := a.limiter.Check(clientIP); locked {
-		retryAfter := int(remaining.Seconds()) + 1
-		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
-		writeJSON(w, http.StatusTooManyRequests, map[string]any{
-			"error":               "Too many failed setup attempts. Try again later.",
-			"retry_after_seconds": retryAfter,
-		})
-		return
-	} else if delay > 0 {
-		retryAfter := int(delay.Seconds()) + 1
-		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
-		writeJSON(w, http.StatusTooManyRequests, map[string]any{
-			"error":               "Too many failed setup attempts. Try again shortly.",
-			"retry_after_seconds": retryAfter,
-		})
-		return
-	}
-
 	var req struct {
 		Username   string `json:"username"`
 		Password   string `json:"password"`
@@ -168,29 +164,62 @@ func (a *APIHandler) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		req.SetupToken = strings.TrimSpace(r.Header.Get("X-Setup-Token"))
 	}
 
+	clientIP := ExtractClientIP(r)
+	if locked, remaining, delay := a.limiter.Check(clientIP, req.Username); locked {
+		a.recordAudit(r, "setup", req.Username, "locked")
+		retryAfter := int(remaining.Seconds()) + 1
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error":               "Too many failed setup attempts. Try again later.",
+			"retry_after_seconds": retryAfter,
+		})
+		return
+	} else if delay > 0 {
+		a.recordAudit(r, "setup", req.Username, "throttled")
+		retryAfter := int(delay.Seconds()) + 1
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error":               "Too many failed setup attempts. Try again shortly.",
+			"retry_after_seconds": retryAfter,
+		})
+		return
+	}
+
 	if err := a.auth.SetAdminCredentials(req.Username, req.Password, req.SetupToken); err != nil {
 		switch {
 		case errors.Is(err, ErrInvalidSetupToken):
-			a.limiter.RecordFailure(clientIP)
+			a.limiter.RecordFailure(clientIP, req.Username)
+			a.recordAudit(r, "setup", req.Username, "invalid_token")
 			writeError(w, http.StatusForbidden, "Invalid or expired setup token")
 		case errors.Is(err, ErrAlreadyConfigured):
+			a.recordAudit(r, "setup", req.Username, "already_configured")
 			writeError(w, http.StatusForbidden, "Administrator credentials have already been configured")
 		case errors.Is(err, ErrBcryptBusy):
+			a.recordAudit(r, "setup", req.Username, "busy")
 			w.Header().Set("Retry-After", "2")
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{
 				"error":               "Credential hashing is busy. Retry shortly.",
 				"retry_after_seconds": 2,
 			})
-		case strings.Contains(err.Error(), "username"), strings.Contains(err.Error(), "password"):
-			writeError(w, http.StatusBadRequest, err.Error())
+		case PasswordPolicyMessage(err) != "":
+			a.recordAudit(r, "setup", req.Username, "rejected_policy")
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": PasswordPolicyMessage(err),
+				"code":  "invalid_password",
+			})
+		case errors.Is(err, ErrUsernameEmpty):
+			a.recordAudit(r, "setup", req.Username, "rejected_username")
+			writeError(w, http.StatusBadRequest, "Username cannot be empty")
 		default:
+			a.recordAudit(r, "setup", req.Username, "error")
 			slog.Error("failed to complete first-run setup", "err", err)
 			writeError(w, http.StatusInternalServerError, "Failed to persist administrator credentials")
 		}
 		return
 	}
 
-	a.limiter.RecordSuccess(clientIP)
+	a.limiter.RecordSuccess(clientIP, req.Username)
+	a.recordAudit(r, "setup", req.Username, "success")
 	token, err := a.auth.CreateSession(req.Username)
 	if err != nil {
 		slog.Error("credentials saved but session creation failed", "err", err)
@@ -210,31 +239,6 @@ func (a *APIHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	clientIP := ExtractClientIP(r)
 
-	// Check if this IP is currently locked out or subject to progressive delay.
-	locked, remaining, delay := a.limiter.Check(clientIP)
-	if locked {
-		retryAfter := int(remaining.Seconds()) + 1
-		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
-		writeJSON(w, http.StatusTooManyRequests, map[string]any{
-			"error":               "Too many failed login attempts. Account temporarily locked for security.",
-			"retry_after_seconds": retryAfter,
-		})
-		return
-	}
-
-	// Progressive-delay gate: reject immediately with 429 instead of sleeping.
-	// A sleeping handler pins a goroutine and socket per attempt — a
-	// self-inflicted slowloris on a single-core Pi (audit C12 / Gate 0).
-	if delay > 0 {
-		retryAfter := int(delay.Seconds()) + 1
-		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
-		writeJSON(w, http.StatusTooManyRequests, map[string]any{
-			"error":               "Too many failed login attempts. Please retry shortly.",
-			"retry_after_seconds": retryAfter,
-		})
-		return
-	}
-
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -245,18 +249,45 @@ func (a *APIHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Lockout check: IP+username pair with the shorter IP-only backstop (DEC10).
+	if locked, remaining, delay := a.limiter.Check(clientIP, req.Username); locked {
+		a.recordAudit(r, "login", req.Username, "locked")
+		retryAfter := int(remaining.Seconds()) + 1
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error":               "Too many failed login attempts. Account temporarily locked for security.",
+			"retry_after_seconds": retryAfter,
+		})
+		return
+	} else if delay > 0 {
+		// Progressive-delay gate: reject immediately with 429 instead of
+		// sleeping. A sleeping handler pins a goroutine and socket per
+		// attempt - a self-inflicted slowloris on a single-core Pi.
+		a.recordAudit(r, "login", req.Username, "throttled")
+		retryAfter := int(delay.Seconds()) + 1
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error":               "Too many failed login attempts. Please retry shortly.",
+			"retry_after_seconds": retryAfter,
+		})
+		return
+	}
+
 	ok, err := a.auth.VerifyCredentials(req.Username, req.Password)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrBcryptBusy):
+			a.recordAudit(r, "login", req.Username, "busy")
 			w.Header().Set("Retry-After", "2")
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{
 				"error":               "Credential verification is busy. Retry shortly.",
 				"retry_after_seconds": 2,
 			})
 		case errors.Is(err, ErrAuthFileBroken):
+			a.recordAudit(r, "login", req.Username, "auth_file_broken")
 			writeError(w, http.StatusServiceUnavailable, "auth.json is invalid; delete it and restart to reset credentials")
 		default:
+			a.recordAudit(r, "login", req.Username, "error")
 			slog.Error("credential verification failed", "err", err)
 			writeError(w, http.StatusInternalServerError, "Authentication is temporarily unavailable")
 		}
@@ -264,12 +295,13 @@ func (a *APIHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !ok {
-		lockedNow, _, lockoutDur := a.limiter.RecordFailure(clientIP)
+		lockedNow, _, lockoutDur := a.limiter.RecordFailure(clientIP, req.Username)
+		a.recordAudit(r, "login", req.Username, "failure")
 		if lockedNow {
 			retryAfter := int(lockoutDur.Seconds()) + 1
 			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{
-				"error":               "Too many failed login attempts. Locked out for 15 minutes.",
+				"error":               "Too many failed login attempts. Account temporarily locked.",
 				"retry_after_seconds": retryAfter,
 			})
 			return
@@ -278,7 +310,8 @@ func (a *APIHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.limiter.RecordSuccess(clientIP)
+	a.limiter.RecordSuccess(clientIP, req.Username)
+	a.recordAudit(r, "login", req.Username, "success")
 	token, err := a.auth.CreateSession(req.Username)
 	if err != nil {
 		slog.Error("failed to create session", "err", err)
@@ -296,11 +329,102 @@ func (a *APIHandler) handleLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if cookie, err := r.Cookie(sessionCookieName); err == nil {
+	if cookie, err := a.auth.sessionCookie(r); err == nil {
 		a.auth.RevokeSession(cookie.Value)
 	}
 	a.auth.ClearSessionCookie(w)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handlePasswordChange implements POST /api/v1/auth/password (plan B5, DEC4).
+// The current session stays valid; every other session is revoked. The login
+// limiter also gates this endpoint (R-B09): a stolen session must not get
+// unlimited bcrypt-speed guesses at the current password.
+func (a *APIHandler) handlePasswordChange(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxAuthBodyBytes)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+
+	username := a.auth.CurrentUsername()
+	clientIP := ExtractClientIP(r)
+	if locked, remaining, delay := a.limiter.Check(clientIP, username); locked {
+		a.recordAudit(r, "password_change", username, "locked")
+		retryAfter := int(remaining.Seconds()) + 1
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error":               "Too many failed password attempts. Try again later.",
+			"retry_after_seconds": retryAfter,
+		})
+		return
+	} else if delay > 0 {
+		a.recordAudit(r, "password_change", username, "throttled")
+		retryAfter := int(delay.Seconds()) + 1
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error":               "Too many failed password attempts. Try again shortly.",
+			"retry_after_seconds": retryAfter,
+		})
+		return
+	}
+
+	if err := a.auth.ChangePassword(req.CurrentPassword, req.NewPassword); err != nil {
+		switch {
+		case PasswordPolicyMessage(err) != "":
+			a.recordAudit(r, "password_change", username, "rejected_policy")
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": PasswordPolicyMessage(err),
+				"code":  "invalid_password",
+			})
+		case errors.Is(err, ErrInvalidCurrentPassword):
+			a.limiter.RecordFailure(clientIP, username)
+			a.recordAudit(r, "password_change", username, "invalid_current")
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": "Current password is incorrect",
+				"code":  "invalid_current_password",
+			})
+		case errors.Is(err, ErrBcryptBusy):
+			a.recordAudit(r, "password_change", username, "busy")
+			w.Header().Set("Retry-After", "2")
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{
+				"error":               "Credential hashing is busy. Retry shortly.",
+				"retry_after_seconds": 2,
+			})
+		case errors.Is(err, ErrAuthFileBroken):
+			a.recordAudit(r, "password_change", username, "auth_file_broken")
+			writeError(w, http.StatusServiceUnavailable, "auth.json is invalid; delete it and restart to reset credentials")
+		case errors.Is(err, ErrAuthNotConfigured):
+			a.recordAudit(r, "password_change", username, "not_configured")
+			writeError(w, http.StatusBadRequest, "Administrator credentials are not configured")
+		default:
+			a.recordAudit(r, "password_change", username, "error")
+			slog.Error("password change failed", "err", err)
+			writeError(w, http.StatusInternalServerError, "Failed to change password")
+		}
+		return
+	}
+
+	a.limiter.RecordSuccess(clientIP, username)
+	revoked := 0
+	if cookie, err := a.auth.sessionCookie(r); err == nil {
+		revoked = a.auth.RevokeOtherSessions(cookie.Value)
+	}
+	a.recordAudit(r, "password_change", username, "success")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "revoked_sessions": revoked})
+}
+
+// handleAudit implements GET /api/v1/audit (plan B10): a bounded, read-only
+// view of the security-relevant action ring.
+func (a *APIHandler) handleAudit(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"entries":  a.audit.Snapshot(),
+		"capacity": auditRingSize,
+	})
 }
 
 func (a *APIHandler) handleDevices(w http.ResponseWriter, r *http.Request) {
@@ -342,6 +466,7 @@ func (a *APIHandler) handleDevices(w http.ResponseWriter, r *http.Request) {
 		})
 		if err != nil {
 			slog.Error("failed to add device", "device_id", dev.ID, "err", err)
+			a.recordAudit(r, "device_add", dev.ID, "error")
 			writeDeviceTransactionError(w, err)
 			return
 		}
@@ -362,6 +487,7 @@ func (a *APIHandler) handleDevices(w http.ResponseWriter, r *http.Request) {
 			if rbErr := a.rollbackDevices(before); rbErr != nil {
 				slog.Error("failed to roll back device add after activation failure", "device_id", dev.ID, "err", rbErr)
 			}
+			a.recordAudit(r, "device_add", dev.ID, "rolled_back")
 			writeJSON(w, http.StatusConflict, map[string]any{
 				"ok":          false,
 				"error":       "device activation failed; change rolled back",
@@ -372,6 +498,7 @@ func (a *APIHandler) handleDevices(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		a.recordAudit(r, "device_add", dev.ID, "success")
 		writeJSON(w, http.StatusCreated, map[string]any{
 			"ok":          true,
 			"device":      dev,
@@ -477,6 +604,7 @@ func (a *APIHandler) handleDeviceUpdate(w http.ResponseWriter, r *http.Request) 
 	})
 	if err != nil {
 		slog.Error("failed to update device", "device_id", id, "err", err)
+		a.recordAudit(r, "device_update", id, "error")
 		writeDeviceTransactionError(w, err)
 		return
 	}
@@ -497,6 +625,7 @@ func (a *APIHandler) handleDeviceUpdate(w http.ResponseWriter, r *http.Request) 
 		if rbErr := a.rollbackDevices(before); rbErr != nil {
 			slog.Error("failed to roll back device update after activation failure", "device_id", dev.ID, "err", rbErr)
 		}
+		a.recordAudit(r, "device_update", dev.ID, "rolled_back")
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"ok":          false,
 			"error":       "device activation failed; change rolled back",
@@ -507,6 +636,7 @@ func (a *APIHandler) handleDeviceUpdate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	a.recordAudit(r, "device_update", dev.ID, "success")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":          true,
 		"device":      dev,
@@ -533,6 +663,7 @@ func (a *APIHandler) handleDeviceDelete(w http.ResponseWriter, r *http.Request) 
 	})
 	if err != nil {
 		slog.Error("failed to delete device", "device_id", id, "err", err)
+		a.recordAudit(r, "device_delete", id, "error")
 		writeDeviceTransactionError(w, err)
 		return
 	}
@@ -543,6 +674,7 @@ func (a *APIHandler) handleDeviceDelete(w http.ResponseWriter, r *http.Request) 
 		}
 		// Log the internal detail; never echo it to the client.
 		slog.Error("device delete activation failed", "device_id", id, "err", reloadErr)
+		a.recordAudit(r, "device_delete", id, "rolled_back")
 		writeError(w, http.StatusInternalServerError, "device delete activation failed; change rolled back")
 		return
 	}
@@ -550,6 +682,7 @@ func (a *APIHandler) handleDeviceDelete(w http.ResponseWriter, r *http.Request) 
 		a.pinger.TriggerSweep()
 	}
 
+	a.recordAudit(r, "device_delete", id, "success")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -579,10 +712,12 @@ func (a *APIHandler) handleSessionByID(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if a.meter == nil || !a.meter.DisconnectSession(id) {
+		a.recordAudit(r, "session_disconnect", id, "not_found")
 		writeError(w, http.StatusNotFound, "Session not found or already closed")
 		return
 	}
 
+	a.recordAudit(r, "session_disconnect", id, "success")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -622,6 +757,7 @@ func (a *APIHandler) handleResetCounters(w http.ResponseWriter, r *http.Request)
 		a.appLogger.Reset()
 	}
 
+	a.recordAudit(r, "reset_counters", "traffic+logs", "success")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -677,6 +813,16 @@ func (a *APIHandler) CollectMetrics() map[string]any {
 		metrics["ws_origin_rejections"] = ws.OriginRejected
 		metrics["ws_version_rejections"] = ws.VersionRejected
 		metrics["ws_oversized_dropped"] = ws.OversizedDropped
+		metrics["ws_ip_rejections"] = ws.IPRejected
+	}
+	if a.limiter != nil {
+		metrics["login_limiter"] = a.limiter.Snapshot()
+	}
+	if a.connStatsGetter != nil {
+		metrics["http_connections"] = a.connStatsGetter()
+	}
+	if a.audit != nil {
+		metrics["audit_entries"] = a.audit.Len()
 	}
 	if a.admission != nil {
 		metrics["admission"] = a.admission.Snapshot()
@@ -808,4 +954,112 @@ func writeJSON(w http.ResponseWriter, status int, data any) {
 
 func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+// Audit ring (plan B10, §4.4): 256 fixed entries of at most 512 bytes each
+// (ts 8B + time 24B + four capped strings <= 272B + a ~90B struct header), so
+// the whole ring is <= 128 KiB. Fixed array + overwrite: never grows.
+const (
+	auditRingSize   = 256
+	auditMaxActorIP = 48
+	auditMaxAction  = 48
+	auditMaxTarget  = 128
+	auditMaxOutcome = 48
+)
+
+// AuditEntry is one security-relevant event: who (actor IP), what (action),
+// on which object (target) and how it ended (outcome).
+type AuditEntry struct {
+	Timestamp int64  `json:"timestamp"`
+	Time      string `json:"time"`
+	ActorIP   string `json:"actor_ip"`
+	Action    string `json:"action"`
+	Target    string `json:"target"`
+	Outcome   string `json:"outcome"`
+}
+
+type auditRing struct {
+	mu      sync.Mutex
+	entries [auditRingSize]AuditEntry
+	next    int
+	count   int
+}
+
+func newAuditRing() *auditRing {
+	return &auditRing{}
+}
+
+// clampAuditField strips control characters and enforces the per-field byte
+// cap without splitting a UTF-8 rune.
+func clampAuditField(s string, max int) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	out := b.String()
+	if len(out) <= max {
+		return out
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(out[cut]) {
+		cut--
+	}
+	return out[:cut]
+}
+
+// Record appends one entry, overwriting the oldest at capacity.
+func (r *auditRing) Record(ip, action, target, outcome string) {
+	now := time.Now()
+	entry := AuditEntry{
+		Timestamp: now.UnixMilli(),
+		Time:      now.Format("2006-01-02 15:04:05"),
+		ActorIP:   clampAuditField(ip, auditMaxActorIP),
+		Action:    clampAuditField(action, auditMaxAction),
+		Target:    clampAuditField(target, auditMaxTarget),
+		Outcome:   clampAuditField(outcome, auditMaxOutcome),
+	}
+
+	r.mu.Lock()
+	r.entries[r.next] = entry
+	r.next = (r.next + 1) % auditRingSize
+	if r.count < auditRingSize {
+		r.count++
+	}
+	r.mu.Unlock()
+}
+
+// Snapshot returns the entries in chronological order.
+func (r *auditRing) Snapshot() []AuditEntry {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	out := make([]AuditEntry, 0, r.count)
+	start := r.next - r.count
+	if start < 0 {
+		start += auditRingSize
+	}
+	for i := 0; i < r.count; i++ {
+		out = append(out, r.entries[(start+i)%auditRingSize])
+	}
+	return out
+}
+
+// Len returns the number of stored entries.
+func (r *auditRing) Len() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.count
+}
+
+// recordAudit stores one event attributed to the request's source address.
+func (a *APIHandler) recordAudit(r *http.Request, action, target, outcome string) {
+	if a.audit == nil {
+		return
+	}
+	a.audit.Record(ExtractClientIP(r), action, target, outcome)
 }

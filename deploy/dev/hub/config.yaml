@@ -12,6 +12,10 @@ features:
 
 security:
   auth_enabled: false
+  # Gate 0 dev harness only: this config intentionally runs without auth on
+  # container-local binds. The B4 startup refusal requires an explicit opt-out
+  # for auth-off + non-loopback + ACL-off. Never copy this to production.
+  allow_insecure_bind: true
 
 access_control:
   enabled: false

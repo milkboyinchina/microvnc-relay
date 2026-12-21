@@ -6,6 +6,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# Fail fast on malformed YAML before the daemon starts (plan B7 / §4.9).
+# --check-config validates syntax only; the B4 exposure policy is enforced by
+# the daemon itself, so a syntactically valid config always passes this gate.
+ExecStartPre=/usr/local/bin/microvnc-relay -config /etc/microvnc-relay/config.yaml --check-config
 ExecStart=/usr/local/bin/microvnc-relay -config /etc/microvnc-relay/config.yaml
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
@@ -15,25 +19,61 @@ RestartSec=5s
 # GOMEMLIMIT is a soft Go-heap ceiling: worst-case RSS ~= non-heap base
 # (~8-10MB binary text + stacks) + limit, so 24MiB keeps RSS under the
 # 35MB contract (48MiB allowed ~13MB of overshoot). MemoryHigh throttles
-# before the MemoryMax hard backstop.
+# before the MemoryMax hard backstop. MemorySwapMax=0 keeps the working set
+# resident (no swap thrash on SD-card hosts); TasksMax caps goroutine/thread
+# sprawl; LimitCORE=0 avoids core dumps on flash.
 Environment="GOMEMLIMIT=24MiB" "GOGC=50"
 MemoryHigh=32M
 MemoryMax=48M
+MemorySwapMax=0
 LimitNOFILE=65536
+LimitCORE=0
+TasksMax=256
 
-# Sandboxing & System Hardening
-ProtectSystem=full
+# Sandboxing & System Hardening — Stage 1 (plan B7 / §4.9, DEC9).
+# Still runs as root; no user change yet. ProtectSystem=strict mounts the
+# whole filesystem read-only except ReadWritePaths below.
+ProtectSystem=strict
 ProtectHome=true
 NoNewPrivileges=true
 PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+# The relay is TCP-only over IPv4/IPv6 (plus AF_UNIX for local tooling).
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# NOTE: SystemCallFilter=@system-service is intentionally NOT enabled here.
+# The locked plan (§4.9) scopes Stage 1 to SystemCallArchitectures=native;
+# a syscall allowlist must be verified on the target Pi (the relay uses
+# splice(2)/TCP_INFO) before it is turned on. Enable it only after an
+# on-hardware soak confirms no syscall is denied.
 
-# ProtectSystem=full mounts /etc read-only. The relay must write auth.json and
-# targets.yaml there, and its PID file under /run. RuntimeDirectory creates
-# /run/microvnc-relay. This unit runs as root; dropping to a dedicated uvnc
-# user is a Phase 4 packaging item.
+# ProtectSystem=strict makes everything read-only except ReadWritePaths. The
+# relay must write auth.json and targets.yaml under /etc/microvnc-relay, and
+# its PID file under /run/microvnc-relay. RuntimeDirectory creates
+# /run/microvnc-relay (owned by the service user). If you enable
+# logging.disk_logging, add the LogFile's directory to ReadWritePaths.
 RuntimeDirectory=microvnc-relay
 RuntimeDirectoryMode=0750
 ReadWritePaths=/etc/microvnc-relay /run/microvnc-relay
+
+# ----------------------------------------------------------------------------
+# Stage 2 — dedicated uvnc user (DEC9). scripts/install-systemd.sh creates the
+# uvnc system account, chowns /etc/microvnc-relay + /run/microvnc-relay, and
+# drops /etc/systemd/system/microvnc-relay.service.d/10-uvnc-stage2.conf to
+# activate these directives. They are commented here so the base unit stays a
+# valid root service (backward compat) and rollback is just removing the
+# drop-in. CAP_NET_BIND_SERVICE is granted because virtual_port may be set
+# below 1024; it is the only capability the service can ever hold.
+# ----------------------------------------------------------------------------
+# User=uvnc
+# Group=uvnc
+# CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+# AmbientCapabilities=CAP_NET_BIND_SERVICE
 
 # Logging directly to systemd journal (avoids SD card flash wearout)
 StandardOutput=journal

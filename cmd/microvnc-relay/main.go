@@ -80,6 +80,15 @@ func main() {
 	defer appLogger.Close()
 	appLogger.SetAsDefault()
 
+	// B4 (findings F15/F28): warn loudly on insecure WebUI exposure and
+	// refuse the dangerous combination (auth off + non-loopback bind + ACL
+	// off) unless security.allow_insecure_bind is explicitly true. Runs
+	// before the PID file is written so a refusal never leaves one behind.
+	if err := checkWebUIExposure(cfg); err != nil {
+		slog.Error("Refusing to start with an insecure WebUI exposure", "error", err)
+		os.Exit(1)
+	}
+
 	pidPath := writePIDFile(resolvedConfig, pidFile)
 	if pidPath != "" {
 		defer os.Remove(pidPath)
@@ -356,6 +365,18 @@ func resolveConfigPath(customPath string) string {
 	}
 
 	return "./config.example.yaml"
+}
+
+// checkWebUIExposure logs the B4 exposure warnings via slog and returns the
+// refusal error when the configuration must not start (nil otherwise). The
+// policy itself lives in config.EvaluateWebUIExposure so it stays testable
+// without a running daemon.
+func checkWebUIExposure(cfg *config.Config) error {
+	warnings, refusal := cfg.EvaluateWebUIExposure()
+	for _, warning := range warnings {
+		slog.Warn(warning)
+	}
+	return refusal
 }
 
 func logConfigurationSummary(cfg *config.Config) {

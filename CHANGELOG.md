@@ -67,6 +67,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - WebSocket frame payload/header buffers now use bounded pools instead of per-frame allocations.
 - Dead duplicate `setupDebugBridge` in `cmd/microvnc-relay` removed; the live dev bridge is `internal/web/debug_dev.go`.
 
+### Security Hardening (refactor-hardening Phase B)
+
+#### Added
+- `security.session_idle_timeout_minutes` (default `0` = disabled): optional sliding idle expiry for WebUI sessions. Activity refreshes the session; `session_timeout_minutes` remains the absolute limit.
+- `POST /api/v1/auth/password` now shares the login rate limiter (IP+username lockout and progressive delay), so a stolen session cannot brute-force the current password at bcrypt speed.
+
+#### Changed
+- `scripts/install-systemd.sh` installs `config.yaml` as `0600`, restarts a running unit with `systemctl try-restart` after installing the unit/drop-in, and removes a stale Stage 2 drop-in when re-run with `--keep-root` (otherwise the service kept running as `uvnc`).
+
+#### Security
+- The daemon warns when `config.yaml` is group/world-readable (expected `0600`), alongside the existing `auth.json` / `targets.yaml` warnings.
+- A legacy `security.password_hash` is scrubbed from `config.yaml` once `auth.json` is authoritative (credentials preserved, comments kept).
+- `targets.yaml` permission tightening now uses `lstat` and never `chmod`s through a symlink.
+- The WebUI shows the cleartext-credentials warning when auth is enabled, the dashboard is non-loopback, and `secure_cookies` is off; password length checks count UTF-8 bytes like the server.
+- HSTS is sent as `max-age=63072000` only (no `includeSubDomains`), and API responses denied by the access-control middleware still carry `Cache-Control: no-store`.
+
 ### Added
 - Milestone 1 scaffolding: Go module `github.com/milkboyinchina/microvnc-relay` with pure-Go dependencies (`gopkg.in/yaml.v3`, `golang.org/x/crypto`, `golang.org/x/sys`).
 - Configuration package (`internal/config`) with full YAML parsing, CIDR subnet access control, connection limits, and atomic save via temporary file replacement.

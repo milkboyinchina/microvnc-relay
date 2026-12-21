@@ -1,0 +1,36 @@
+# Dependabot configuration (plan B13).
+#
+# Two ecosystems are tracked:
+#   - gomod: Go module dependencies (go.mod / go.sum).
+#   - github-actions: the SHA-pinned actions in .github/workflows/ci.yml.
+#     Dependabot reads the `# vX.Y.Z` comment next to each pinned SHA and
+#     proposes updates when a newer release is published.
+#
+# Updates are grouped per ecosystem to keep PR noise low on this small repo.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: deps
+      include: scope
+    groups:
+      go-modules:
+        patterns:
+          - "*"
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: deps
+      include: scope
+    groups:
+      github-actions:
+        patterns:
+          - "*"

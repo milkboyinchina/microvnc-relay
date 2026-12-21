@@ -52,6 +52,9 @@ server:
   # WebUI & API listener (Ignored if features.webui_enabled is false)
   # Bind to "0.0.0.0:8080" for all interfaces, or NetBird IP (e.g. "100.64.0.1:8080")
   # NetBird relay recipe: use the wt0 address only so the dashboard never hits WAN.
+  # WARNING: a non-loopback bind is logged loudly at startup. If auth is also
+  # disabled and access_control is off, the relay REFUSES to start unless
+  # security.allow_insecure_bind is explicitly true (see below).
   web_bind: "0.0.0.0:8080"
 
   # Base listener IP for Mode 1 generic TCP listeners (despite the legacy key name)
@@ -80,10 +83,22 @@ security:
   # Session timeout in minutes
   session_timeout_minutes: 1440
 
+  # Optional sliding idle timeout in minutes (0 = disabled). When set, a
+  # session that is unused for this long expires even before the absolute
+  # session_timeout_minutes limit; activity refreshes it.
+  session_idle_timeout_minutes: 0
+
   # Set the Secure attribute on session cookies. Enable when the WebUI is
   # reached over HTTPS (reverse proxy or overlay TLS); leave false for
   # plain-HTTP overlay/localhost deployments.
   secure_cookies: false
+
+  # Explicit opt-out for the startup refusal: permits the combination
+  # auth_enabled: false + non-loopback web_bind + access_control disabled.
+  # Default false — the insecure combination must be a deliberate choice.
+  # Only set true on a trusted network (e.g. the Gate 0 dev harness);
+  # production deployments should keep auth or access control enabled.
+  allow_insecure_bind: false
 
 # ==============================================================================
 # Access Control & Subnet Whitelist

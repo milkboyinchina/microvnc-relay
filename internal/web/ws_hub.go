@@ -21,7 +21,10 @@ import (
 const (
 	wsMagicGUID         = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 	defaultMaxWSClients = 8
-	maxWSFrameBytes     = 4 * 1024
+	// defaultMaxWSPerIP bounds one source address to two telemetry sockets so
+	// a single host cannot occupy the global client cap (plan B11).
+	defaultMaxWSPerIP = 2
+	maxWSFrameBytes   = 4 * 1024
 	// maxWSQueuedPayloadBytes caps one telemetry payload held in a send queue.
 	maxWSQueuedPayloadBytes = 64 * 1024
 	// wsSendQueueDepth is the number of payloads queued per client. Together
@@ -49,6 +52,7 @@ type wsClient struct {
 	bufr    *bufio.Reader
 	bufw    *bufio.Writer
 	writeMu sync.Mutex
+	ip      string
 
 	// send is drained by one writer goroutine. Broadcast never blocks on a
 	// socket: it enqueues or evicts.
@@ -76,6 +80,7 @@ type WSStats struct {
 	OriginRejected   uint64 `json:"origin_rejected"`
 	VersionRejected  uint64 `json:"version_rejected"`
 	OversizedDropped uint64 `json:"oversized_dropped"`
+	IPRejected       uint64 `json:"ip_rejected"`
 }
 
 func (c *wsClient) writeFrame(opcode byte, payload []byte) error {
@@ -219,7 +224,11 @@ func (c *wsClient) writePump() {
 type WSHub struct {
 	mu      sync.RWMutex
 	clients map[*wsClient]struct{}
-	closed  bool
+	// perIP counts live clients per normalized source address. Entries are
+	// deleted at zero, so the map is bounded by maxClients.
+	perIP    map[string]int
+	maxPerIP int
+	closed   bool
 
 	maxClients int
 
@@ -227,13 +236,16 @@ type WSHub struct {
 	originRejected   atomic.Uint64
 	versionRejected  atomic.Uint64
 	oversizedDropped atomic.Uint64
+	ipRejected       atomic.Uint64
 }
 
 // NewWSHub initializes the WebSocket broadcast hub.
 func NewWSHub() *WSHub {
 	return &WSHub{
 		clients:    make(map[*wsClient]struct{}),
+		perIP:      make(map[string]int),
 		maxClients: defaultMaxWSClients,
+		maxPerIP:   defaultMaxWSPerIP,
 	}
 }
 
@@ -244,6 +256,13 @@ func (h *WSHub) SetMaxClients(n int) {
 	}
 	h.mu.Lock()
 	h.maxClients = n
+	h.mu.Unlock()
+}
+
+// SetMaxPerIP changes the per-source-address cap. Values <= 0 disable it.
+func (h *WSHub) SetMaxPerIP(n int) {
+	h.mu.Lock()
+	h.maxPerIP = n
 	h.mu.Unlock()
 }
 
@@ -261,6 +280,16 @@ func (h *WSHub) Stats() WSStats {
 		OriginRejected:   h.originRejected.Load(),
 		VersionRejected:  h.versionRejected.Load(),
 		OversizedDropped: h.oversizedDropped.Load(),
+		IPRejected:       h.ipRejected.Load(),
+	}
+}
+
+// releaseIPLocked decrements a per-IP slot. The caller holds h.mu.
+func (h *WSHub) releaseIPLocked(ip string) {
+	if n := h.perIP[ip]; n > 1 {
+		h.perIP[ip] = n - 1
+	} else {
+		delete(h.perIP, ip)
 	}
 }
 
@@ -303,12 +332,38 @@ func (h *WSHub) HandleUpgrade(w http.ResponseWriter, r *http.Request) error {
 		return errors.New("invalid Sec-WebSocket-Key")
 	}
 
+	ip := normalizeLimiterKey(ExtractClientIP(r))
+
+	// Reserve the per-IP slot before hijacking so concurrent upgrades cannot
+	// overshoot the cap. Every later error path releases it.
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return errors.New("hub is closed")
+	}
+	if h.maxPerIP > 0 && h.perIP[ip] >= h.maxPerIP {
+		h.mu.Unlock()
+		h.ipRejected.Add(1)
+		writeError(w, http.StatusTooManyRequests, "too many websocket connections from this address")
+		return fmt.Errorf("per-IP websocket cap reached for %s", ip)
+	}
+	h.perIP[ip]++
+	h.mu.Unlock()
+
+	releaseIP := func() {
+		h.mu.Lock()
+		h.releaseIPLocked(ip)
+		h.mu.Unlock()
+	}
+
 	hj, ok := w.(http.Hijacker)
 	if !ok {
+		releaseIP()
 		return errors.New("server does not support hijacking")
 	}
 	conn, rw, err := hj.Hijack()
 	if err != nil {
+		releaseIP()
 		return fmt.Errorf("hijack error: %w", err)
 	}
 
@@ -324,10 +379,12 @@ func (h *WSHub) HandleUpgrade(w http.ResponseWriter, r *http.Request) error {
 		acceptKey,
 	)
 	if _, err := rw.WriteString(response); err != nil {
+		releaseIP()
 		_ = conn.Close()
 		return err
 	}
 	if err := rw.Flush(); err != nil {
+		releaseIP()
 		_ = conn.Close()
 		return err
 	}
@@ -336,6 +393,7 @@ func (h *WSHub) HandleUpgrade(w http.ResponseWriter, r *http.Request) error {
 		conn:      conn,
 		bufr:      rw.Reader,
 		bufw:      rw.Writer,
+		ip:        ip,
 		send:      make(chan []byte, wsSendQueueDepth),
 		done:      make(chan struct{}),
 		createdAt: time.Now(),
@@ -345,6 +403,7 @@ func (h *WSHub) HandleUpgrade(w http.ResponseWriter, r *http.Request) error {
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
+		releaseIP()
 		_ = conn.Close()
 		return errors.New("hub is closed")
 	}
@@ -356,6 +415,7 @@ func (h *WSHub) HandleUpgrade(w http.ResponseWriter, r *http.Request) error {
 		}
 		if evicted != nil {
 			delete(h.clients, evicted)
+			h.releaseIPLocked(evicted.ip)
 			h.evicted.Add(1)
 		}
 	}
@@ -579,7 +639,12 @@ func validCloseCode(code uint16) bool {
 
 func (h *WSHub) removeClient(c *wsClient) {
 	h.mu.Lock()
-	delete(h.clients, c)
+	// Only release the per-IP slot if this client still owns one: an evicted
+	// client was already unregistered (and its slot released) under the lock.
+	if _, registered := h.clients[c]; registered {
+		delete(h.clients, c)
+		h.releaseIPLocked(c.ip)
+	}
 	h.mu.Unlock()
 }
 
@@ -625,6 +690,7 @@ func (h *WSHub) Close() {
 		clients = append(clients, c)
 	}
 	h.clients = make(map[*wsClient]struct{})
+	h.perIP = make(map[string]int)
 	h.mu.Unlock()
 
 	for _, c := range clients {

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"github.com/milkboyinchina/microvnc-relay/internal/logger"
 	"github.com/milkboyinchina/microvnc-relay/internal/proxy"
 	"github.com/milkboyinchina/microvnc-relay/internal/telemetry"
+	"golang.org/x/crypto/bcrypt"
 )
 
 func setupTestWebServer(t *testing.T, authEnabled bool) (*Server, *config.Config, *proxy.TrafficMeter, *logger.Logger) {
@@ -313,6 +315,16 @@ func TestDeviceCRUDAndMetricsEndpoints(t *testing.T) {
 	if _, ok := metrics["memory_rss_bytes"]; !ok {
 		t.Error("expected memory_rss_bytes in metrics response")
 	}
+	// B8/B11: limiter and connection-ceiling counters are observable.
+	if _, ok := metrics["login_limiter"]; !ok {
+		t.Error("expected login_limiter in metrics response")
+	}
+	if _, ok := metrics["http_connections"]; !ok {
+		t.Error("expected http_connections in metrics response")
+	}
+	if _, ok := metrics["audit_entries"]; !ok {
+		t.Error("expected audit_entries in metrics response")
+	}
 
 	// 6. POST /api/v1/system/reset-counters
 	respReset, err := http.Post(addr+"/api/v1/system/reset-counters", "application/json", nil)
@@ -498,6 +510,20 @@ func TestFirstRunAuthSetupAndReset(t *testing.T) {
 
 	if stAuthed.SetupRequired || !stAuthed.Authenticated {
 		t.Fatalf("unexpected authed state: %+v", stAuthed)
+	}
+
+	// 6. B6: the one-time setup token must never be retrievable from the
+	// in-memory log ring exposed by /api/v1/logs.
+	reqLogs, _ := http.NewRequest(http.MethodGet, addr+"/api/v1/logs", nil)
+	reqLogs.AddCookie(sessCookie)
+	respLogs, err := http.DefaultClient.Do(reqLogs)
+	if err != nil {
+		t.Fatalf("GET /api/v1/logs: %v", err)
+	}
+	defer respLogs.Body.Close()
+	rawLogs, _ := io.ReadAll(respLogs.Body)
+	if strings.Contains(string(rawLogs), setupToken) {
+		t.Fatalf("setup token leaked into /api/v1/logs: %s", rawLogs)
 	}
 }
 
@@ -990,5 +1016,675 @@ func TestCollectMetricsNilMeter(t *testing.T) {
 	}
 	if count, ok := metrics["active_sessions_count"].(int); !ok || count != 0 {
 		t.Fatalf("expected active_sessions_count to be 0, got %v", metrics["active_sessions_count"])
+	}
+}
+
+// TestSecurityHeaders covers B2: every hardening header is present on asset
+// and API responses, and HSTS is only sent when secure cookies are enabled.
+// TestNewServerWiresSessionIdleTimeout covers R-B01: the optional
+// security.session_idle_timeout_minutes key reaches the AuthManager.
+func TestNewServerWiresSessionIdleTimeout(t *testing.T) {
+	server, _, _, _ := setupTestWebServerWithConfig(t, true, func(cfg *config.Config) {
+		cfg.Security.SessionIdleTimeoutMinutes = 30
+	})
+	defer server.Stop(context.Background())
+
+	if got := server.auth.idleTimeout; got != 30*time.Minute {
+		t.Fatalf("auth idle timeout = %v, want 30m", got)
+	}
+}
+
+func TestSecurityHeaders(t *testing.T) {
+	server, _, _, _ := setupTestWebServer(t, false)
+	defer server.Stop(context.Background())
+	addr := "http://" + server.Addr()
+
+	want := map[string]string{
+		"Content-Security-Policy":    contentSecurityPolicy,
+		"X-Content-Type-Options":     "nosniff",
+		"X-Frame-Options":            "DENY",
+		"Referrer-Policy":            "no-referrer",
+		"Permissions-Policy":         "camera=(), microphone=(), geolocation=()",
+		"Cross-Origin-Opener-Policy": "same-origin",
+	}
+	for _, path := range []string{"/", "/app.js", "/api/v1/auth/status"} {
+		resp, err := http.Get(addr + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		for header, value := range want {
+			if got := resp.Header.Get(header); got != value {
+				t.Errorf("%s: header %s = %q, want %q", path, header, got, value)
+			}
+		}
+		if got := resp.Header.Get("Strict-Transport-Security"); got != "" {
+			t.Errorf("%s: HSTS must be absent without secure cookies, got %q", path, got)
+		}
+		_ = resp.Body.Close()
+	}
+
+	// Secure cookies (i.e. HTTPS deployment) enables HSTS.
+	secureServer, _, _, _ := setupTestWebServerWithConfig(t, false, func(cfg *config.Config) {
+		cfg.Security.SecureCookies = true
+	})
+	defer secureServer.Stop(context.Background())
+	resp, err := http.Get("http://" + secureServer.Addr() + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	defer resp.Body.Close()
+	if got := resp.Header.Get("Strict-Transport-Security"); got != "max-age=63072000" {
+		t.Errorf("HSTS = %q, want max-age only (no includeSubDomains)", got)
+	}
+}
+
+// TestAccessControlMiddleware covers B1: allowed and denied source addresses,
+// IPv4-mapped IPv6 normalization, and the JSON-vs-text denial bodies.
+func TestAccessControlMiddleware(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.AccessControl.Enabled = true
+	cfg.AccessControl.AllowedSubnets = []string{"127.0.0.1/32", "::1/128"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	h := accessControl(cfg, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	cases := []struct {
+		name       string
+		remoteAddr string
+		path       string
+		want       int
+	}{
+		{"loopback v4", "127.0.0.1:4444", "/", http.StatusOK},
+		{"loopback v6", "[::1]:4444", "/", http.StatusOK},
+		{"v4-mapped v6", "[::ffff:127.0.0.1]:4444", "/", http.StatusOK},
+		{"denied asset", "192.168.1.10:4444", "/", http.StatusForbidden},
+		{"denied api", "192.168.1.10:4444", "/api/v1/devices", http.StatusForbidden},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		req.RemoteAddr = tc.remoteAddr
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Errorf("%s: status %d, want %d", tc.name, rec.Code, tc.want)
+		}
+		if tc.want == http.StatusForbidden && strings.HasPrefix(tc.path, "/api/") {
+			var body map[string]string
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body["error"] == "" {
+				t.Errorf("%s: expected JSON error envelope, got %q", tc.name, rec.Body.String())
+			}
+		}
+	}
+
+	// Fail closed: enabled ACL with no valid CIDR denies every address.
+	failClosed := config.DefaultConfig()
+	failClosed.AccessControl.Enabled = true
+	failClosed.AccessControl.AllowedSubnets = nil
+	h = accessControl(failClosed, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "127.0.0.1:4444"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("fail-closed ACL: status %d, want 403", rec.Code)
+	}
+}
+
+// TestAccessControlOnWebUIMux is the integration half of B1: the ACL covers
+// static assets, the API and the auth endpoints of the real server, before auth.
+func TestAccessControlOnWebUIMux(t *testing.T) {
+	t.Run("allowed loopback", func(t *testing.T) {
+		server, _, _, _ := setupTestWebServerWithConfig(t, true, func(cfg *config.Config) {
+			cfg.AccessControl.Enabled = true
+			cfg.AccessControl.AllowedSubnets = []string{"127.0.0.1/32"}
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("Validate: %v", err)
+			}
+		})
+		defer server.Stop(context.Background())
+		addr := "http://" + server.Addr()
+
+		for _, path := range []string{"/", "/app.js", "/api/v1/auth/status"} {
+			resp, err := http.Get(addr + path)
+			if err != nil {
+				t.Fatalf("GET %s: %v", path, err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("%s: status %d, want 200 for an allowed peer", path, resp.StatusCode)
+			}
+		}
+		// Protected API: ACL passed, auth rejects -> 401 (not 403).
+		resp, err := http.Get(addr + "/api/v1/devices")
+		if err != nil {
+			t.Fatalf("GET devices: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("GET devices: status %d, want 401 (ACL allowed, auth denied)", resp.StatusCode)
+		}
+	})
+
+	t.Run("denied peer fails closed", func(t *testing.T) {
+		server, _, _, _ := setupTestWebServerWithConfig(t, true, func(cfg *config.Config) {
+			cfg.AccessControl.Enabled = true
+			// No Validate() runs here, so allowedNets stays empty and the
+			// runtime backstop must fail closed for every peer.
+			cfg.AccessControl.AllowedSubnets = []string{"10.0.0.0/8"}
+		})
+		defer server.Stop(context.Background())
+
+		for _, path := range []string{"/", "/app.js", "/api/v1/auth/status", "/api/v1/login", "/api/v1/ws/telemetry"} {
+			resp, err := http.Get("http://" + server.Addr() + path)
+			if err != nil {
+				t.Fatalf("GET %s: %v", path, err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusForbidden {
+				t.Errorf("%s: status %d, want 403 (ACL must cover the whole mux)", path, resp.StatusCode)
+			}
+			// R-B06: ACL denials on the API must still be uncacheable.
+			if strings.HasPrefix(path, "/api/") {
+				if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+					t.Errorf("%s: Cache-Control = %q, want no-store on ACL denial", path, got)
+				}
+			}
+		}
+	})
+}
+
+// TestCrossOriginGuard covers B3: cross-origin state-changing requests are
+// rejected while curl-style requests (no Origin/Referer) keep working.
+func TestCrossOriginGuard(t *testing.T) {
+	h := crossOriginGuard(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+
+	cases := []struct {
+		name    string
+		method  string
+		origin  string
+		referer string
+		want    int
+	}{
+		{"curl no headers", http.MethodPost, "", "", http.StatusNoContent},
+		{"same origin", http.MethodPost, "http://relay.local:8080", "", http.StatusNoContent},
+		{"cross origin", http.MethodPost, "http://evil.example", "", http.StatusForbidden},
+		{"null origin", http.MethodPost, "null", "", http.StatusForbidden},
+		{"cross referer", http.MethodPost, "", "http://evil.example/x", http.StatusForbidden},
+		{"same referer", http.MethodPost, "", "http://relay.local:8080/x", http.StatusNoContent},
+		{"get is exempt", http.MethodGet, "http://evil.example", "", http.StatusNoContent},
+		{"delete cross origin", http.MethodDelete, "http://evil.example", "", http.StatusForbidden},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(tc.method, "http://relay.local:8080/api/v1/login", nil)
+		if tc.origin != "" {
+			req.Header.Set("Origin", tc.origin)
+		}
+		if tc.referer != "" {
+			req.Header.Set("Referer", tc.referer)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Errorf("%s: status %d, want %d", tc.name, rec.Code, tc.want)
+		}
+	}
+}
+
+// TestLoginRejectsCrossOrigin is the integration half of B3.
+func TestLoginRejectsCrossOrigin(t *testing.T) {
+	server, _, _, _ := setupTestWebServer(t, false)
+	defer server.Stop(context.Background())
+	addr := "http://" + server.Addr()
+
+	body, _ := json.Marshal(map[string]string{"username": "admin", "password": "secret123"})
+	req, _ := http.NewRequest(http.MethodPost, addr+"/api/v1/login", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "http://evil.example")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST login: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin login: status %d, want 403", resp.StatusCode)
+	}
+
+	// curl compatibility: no Origin/Referer still logs in.
+	respCurl, err := http.Post(addr+"/api/v1/login", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("POST login (curl-like): %v", err)
+	}
+	defer respCurl.Body.Close()
+	if respCurl.StatusCode != http.StatusOK {
+		t.Fatalf("curl-like login: status %d, want 200", respCurl.StatusCode)
+	}
+}
+
+// newAuthServerWithConfigFile builds a server with a real config directory so
+// auth.json can be written, with the admin password "secret123".
+func newAuthServerWithConfigFile(t *testing.T) (*Server, string) {
+	t.Helper()
+
+	dir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.Server.WebBind = "127.0.0.1:0"
+	cfg.Features.WebUIEnabled = true
+	cfg.Security.AuthEnabled = true
+	cfg.Security.Username = "admin"
+	hash, err := bcrypt.GenerateFromPassword([]byte("secret123"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("generate hash: %v", err)
+	}
+	cfg.Security.PasswordHash = string(hash)
+	cfg.Devices = nil
+
+	meter := proxy.NewTrafficMeter(false)
+	appLogger, err := logger.New(cfg.Logging, io.Discard)
+	if err != nil {
+		t.Fatalf("logger.New: %v", err)
+	}
+	pinger := telemetry.NewPinger(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil)
+
+	configPath := filepath.Join(dir, "config.yaml")
+	server, err := NewServer(cfg, configPath, meter, pinger, appLogger, nil, "test")
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := server.Start(); err != nil {
+		t.Fatalf("server.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = server.Stop(context.Background()) })
+	return server, dir
+}
+
+func sessionCookieFor(t *testing.T, cookies []*http.Cookie) *http.Cookie {
+	t.Helper()
+	for _, c := range cookies {
+		if c.Name == sessionCookieName || c.Name == secureSessionCookieName {
+			return c
+		}
+	}
+	return nil
+}
+
+// loginCookie performs a login and returns the session cookie.
+func loginCookie(t *testing.T, addr, user, pass string) *http.Cookie {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{"username": user, "password": pass})
+	resp, err := http.Post(addr+"/api/v1/login", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("POST login: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("login %q: status %d, want 200", user, resp.StatusCode)
+	}
+	c := sessionCookieFor(t, resp.Cookies())
+	if c == nil {
+		t.Fatal("login returned no session cookie")
+	}
+	return c
+}
+
+// TestPasswordChangeEndpoint covers B5 end to end: typed 400s, atomic rewrite,
+// other-session revocation and old-password invalidation.
+func TestPasswordChangeEndpoint(t *testing.T) {
+	useFastBcrypt(t)
+	server, dir := newAuthServerWithConfigFile(t)
+	addr := "http://" + server.Addr()
+
+	current := loginCookie(t, addr, "admin", "secret123")
+	other := loginCookie(t, addr, "admin", "secret123")
+
+	change := func(cookie *http.Cookie, cur, next string) *http.Response {
+		t.Helper()
+		body, _ := json.Marshal(map[string]string{"current_password": cur, "new_password": next})
+		req, _ := http.NewRequest(http.MethodPost, addr+"/api/v1/auth/password", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(cookie)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST password: %v", err)
+		}
+		return resp
+	}
+
+	// Wrong current password: typed 400.
+	resp := change(current, "wrong-password", "a-brand-new-passphrase")
+	var payload map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&payload)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest || payload["code"] != "invalid_current_password" {
+		t.Fatalf("wrong current: status %d code %v", resp.StatusCode, payload["code"])
+	}
+
+	// Policy failure: 400, no bcrypt text.
+	resp = change(current, "secret123", "short")
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("weak password: status %d, want 400", resp.StatusCode)
+	}
+	if strings.Contains(string(raw), "$2") {
+		t.Fatalf("bcrypt text leaked: %s", raw)
+	}
+	if !strings.Contains(string(raw), "invalid_password") {
+		t.Fatalf("expected invalid_password code, got %s", raw)
+	}
+
+	// Success.
+	resp = change(current, "secret123", "a-brand-new-passphrase")
+	_ = json.NewDecoder(resp.Body).Decode(&payload)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("valid change: status %d, want 200", resp.StatusCode)
+	}
+
+	info, err := os.Stat(filepath.Join(dir, "auth.json"))
+	if err != nil {
+		t.Fatalf("stat auth.json: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0600 {
+		t.Fatalf("auth.json mode = %04o, want 0600", perm)
+	}
+
+	authed := func(c *http.Cookie) int {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, addr+"/api/v1/devices", nil)
+		req.AddCookie(c)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET devices: %v", err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	if got := authed(current); got != http.StatusOK {
+		t.Fatalf("current session: status %d, want 200 (must stay valid)", got)
+	}
+	if got := authed(other); got != http.StatusUnauthorized {
+		t.Fatalf("other session: status %d, want 401 (must be revoked)", got)
+	}
+
+	// Old password is dead, the new one works.
+	body, _ := json.Marshal(map[string]string{"username": "admin", "password": "secret123"})
+	respOld, err := http.Post(addr+"/api/v1/login", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("POST login old: %v", err)
+	}
+	_ = respOld.Body.Close()
+	if respOld.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("old password: status %d, want 401", respOld.StatusCode)
+	}
+	_ = loginCookie(t, addr, "admin", "a-brand-new-passphrase")
+}
+
+// TestPasswordChangeEndpointRateLimited covers R-B09: wrong current passwords
+// are gated by the login limiter, so a stolen session cannot brute-force the
+// current password at bcrypt speed.
+func TestPasswordChangeEndpointRateLimited(t *testing.T) {
+	useFastBcrypt(t)
+	server, _ := newAuthServerWithConfigFile(t)
+	addr := "http://" + server.Addr()
+	cookie := loginCookie(t, addr, "admin", "secret123")
+
+	change := func() int {
+		t.Helper()
+		body, _ := json.Marshal(map[string]string{
+			"current_password": "wrong-password",
+			"new_password":     "a-brand-new-passphrase",
+		})
+		req, _ := http.NewRequest(http.MethodPost, addr+"/api/v1/auth/password", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(cookie)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST password: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// Three wrong guesses arm the progressive-delay gate.
+	for i := 0; i < 3; i++ {
+		if got := change(); got != http.StatusBadRequest {
+			t.Fatalf("attempt %d: status %d, want 400", i+1, got)
+		}
+	}
+	if got := change(); got != http.StatusTooManyRequests {
+		t.Fatalf("after 3 failures: status %d, want 429 from the limiter", got)
+	}
+}
+
+// TestAuditRing covers B10: fixed-capacity overwrite, bounded fields, and the
+// authenticated /api/v1/audit endpoint recording login outcomes.
+func TestAuditRing(t *testing.T) {
+	ring := newAuditRing()
+	if got := ring.Len(); got != 0 {
+		t.Fatalf("new ring Len = %d", got)
+	}
+	for i := 0; i < auditRingSize+44; i++ {
+		ring.Record("10.0.0.1", "device_add", fmt.Sprintf("dev-%d", i), "success")
+	}
+	if got := ring.Len(); got != auditRingSize {
+		t.Fatalf("Len = %d, want %d", got, auditRingSize)
+	}
+	entries := ring.Snapshot()
+	if len(entries) != auditRingSize {
+		t.Fatalf("Snapshot len = %d", len(entries))
+	}
+	// Oldest 44 were overwritten; the oldest retained entry is dev-44.
+	if entries[0].Target != "dev-44" {
+		t.Fatalf("oldest entry = %q, want dev-44", entries[0].Target)
+	}
+	if entries[len(entries)-1].Target != fmt.Sprintf("dev-%d", auditRingSize+43) {
+		t.Fatalf("newest entry = %q", entries[len(entries)-1].Target)
+	}
+
+	// Field caps and control-character stripping.
+	ring.Record("192.0.2.1", "a\x1b[31mb", strings.Repeat("t", 1000), strings.Repeat("o", 1000))
+	last := ring.Snapshot()[ring.Len()-1]
+	if len(last.Target) > auditMaxTarget || len(last.Outcome) > auditMaxOutcome {
+		t.Fatalf("fields not bounded: %d %d", len(last.Target), len(last.Outcome))
+	}
+	if strings.Contains(last.Action, "\x1b") {
+		t.Fatal("control characters must be stripped")
+	}
+	if last.ActorIP != "192.0.2.1" {
+		t.Fatalf("actor_ip = %q", last.ActorIP)
+	}
+}
+
+// TestAuditEndpointRecordsLogins is the live half of B10.
+func TestAuditEndpointRecordsLogins(t *testing.T) {
+	useFastBcrypt(t)
+	server, _ := newAuthServerWithConfigFile(t)
+	addr := "http://" + server.Addr()
+
+	// One failed login, then one success.
+	bad, _ := json.Marshal(map[string]string{"username": "admin", "password": "wrong"})
+	respBad, err := http.Post(addr+"/api/v1/login", "application/json", bytes.NewReader(bad))
+	if err != nil {
+		t.Fatalf("POST bad login: %v", err)
+	}
+	_ = respBad.Body.Close()
+
+	sess := loginCookie(t, addr, "admin", "secret123")
+
+	// A device mutation must be audited too.
+	devBody, _ := json.Marshal(config.DeviceConfig{
+		ID: "audit-dev", Name: "Audit Dev", Host: "127.0.0.1", Port: 5900, VirtualPort: 5991, Enabled: true,
+	})
+	reqDev, _ := http.NewRequest(http.MethodPost, addr+"/api/v1/devices", bytes.NewReader(devBody))
+	reqDev.Header.Set("Content-Type", "application/json")
+	reqDev.AddCookie(sess)
+	respDev, err := http.DefaultClient.Do(reqDev)
+	if err != nil {
+		t.Fatalf("POST device: %v", err)
+	}
+	_ = respDev.Body.Close()
+	if respDev.StatusCode != http.StatusCreated {
+		t.Fatalf("POST device: status %d, want 201", respDev.StatusCode)
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, addr+"/api/v1/audit", nil)
+	req.AddCookie(sess)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET audit: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET audit: status %d", resp.StatusCode)
+	}
+	var payload struct {
+		Entries  []AuditEntry `json:"entries"`
+		Capacity int          `json:"capacity"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatalf("decode audit: %v", err)
+	}
+	if payload.Capacity != auditRingSize {
+		t.Fatalf("capacity = %d, want %d", payload.Capacity, auditRingSize)
+	}
+
+	outcomes := map[string]bool{}
+	deviceAudited := false
+	for _, e := range payload.Entries {
+		if e.Action == "login" {
+			outcomes[e.Outcome] = true
+		}
+		if e.Action == "device_add" && e.Target == "audit-dev" && e.Outcome == "success" {
+			deviceAudited = true
+		}
+	}
+	if !outcomes["success"] || !outcomes["failure"] {
+		t.Fatalf("expected login success and failure audit entries, got %v", outcomes)
+	}
+	if !deviceAudited {
+		t.Fatal("expected a device_add success audit entry")
+	}
+}
+
+// TestConnLimiterCeiling covers B11: the listener closes excess connections and
+// reports them instead of growing without bound.
+func TestConnLimiterCeiling(t *testing.T) {
+	limiter := newConnLimiter(2)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	wrapped := limiter.Wrap(ln)
+	t.Cleanup(func() { _ = wrapped.Close() })
+
+	accepted := make(chan net.Conn, 4)
+	go func() {
+		for {
+			c, err := wrapped.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c
+		}
+	}()
+
+	addr := ln.Addr().String()
+	dial := func() net.Conn {
+		t.Helper()
+		c, err := net.DialTimeout("tcp", addr, time.Second)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		return c
+	}
+
+	client1 := dial()
+	defer client1.Close()
+	server1 := <-accepted
+	defer server1.Close()
+
+	client2 := dial()
+	defer client2.Close()
+	server2 := <-accepted
+	defer server2.Close()
+
+	if stats := limiter.Stats(); stats.Active != 2 || stats.Limit != 2 {
+		t.Fatalf("stats = %+v, want 2 active of 2", stats)
+	}
+
+	// Third connection is accepted by the kernel, then closed by the limiter.
+	client3 := dial()
+	defer client3.Close()
+	_ = client3.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := client3.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected the over-limit connection to be closed")
+	}
+	if got := limiter.Stats().Rejected; got != 1 {
+		t.Fatalf("Rejected = %d, want 1", got)
+	}
+
+	// Releasing a server-side connection frees a slot for the next one.
+	_ = server1.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for limiter.Stats().Active != 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	client4 := dial()
+	defer client4.Close()
+	select {
+	case server4 := <-accepted:
+		_ = server4.Close()
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected a new connection after a slot was released")
+	}
+}
+
+// TestSecurityUIMarkers covers B4b/B5's frontend half without a JS test runner
+// (DEC8 keeps node:test for Phase D): the auth-disabled banner, the account
+// entry point and the change-password modal must exist and be wired.
+func TestSecurityUIMarkers(t *testing.T) {
+	htmlData, err := os.ReadFile("../../web/dist/index.html")
+	if err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	jsData, err := os.ReadFile("../../web/dist/app.js")
+	if err != nil {
+		t.Fatalf("read app.js: %v", err)
+	}
+	html := string(htmlData)
+	js := string(jsData)
+
+	for _, marker := range []string{
+		`id="auth-disabled-banner"`,
+		`id="auth-banner-title"`,
+		`id="btn-account"`,
+		`id="password-modal"`,
+		`id="password-form"`,
+		`minlength="10"`,
+		`maxlength="72"`,
+	} {
+		if !strings.Contains(html, marker) {
+			t.Errorf("index.html is missing %s", marker)
+		}
+	}
+	for _, marker := range []string{
+		"updateAuthPosture",
+		"/api/v1/auth/password",
+		"isLoopbackHost",
+		"passwordByteLength",
+		"secure_cookies",
+	} {
+		if !strings.Contains(js, marker) {
+			t.Errorf("app.js is missing %s", marker)
+		}
 	}
 }
