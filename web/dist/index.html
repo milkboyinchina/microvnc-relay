@@ -209,6 +209,11 @@
             </div>
           </div>
           <div class="form-group">
+            <label for="form-dev-vnc-type">VNC Server Type (optional)</label>
+            <input type="text" id="form-dev-vnc-type" class="form-control" placeholder="e.g. x11vnc, tightvnc, realvnc" maxlength="64">
+            <small class="form-help">Informational metadata only: it is displayed in the dashboard and does not change relay behavior.</small>
+          </div>
+          <div class="form-group">
             <label class="checkbox-label">
               <input type="checkbox" id="form-dev-enabled" checked>
               <span>Enable this device routing</span>
@@ -319,6 +324,7 @@
     </div>
   </div>
 
-  <script src="/app.js"></script>
+  <!-- Zero-build ES modules: app.js imports ./util.js and ./api.js directly. -->
+  <script type="module" src="/app.js"></script>
 </body>
 </html>

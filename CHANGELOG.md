@@ -12,6 +12,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking: device IDs are now validated as URL-safe slugs.** Every device ID must match `^[a-z0-9][a-z0-9._-]{0,63}$`: it must start with a lowercase letter or digit, may contain only `a-z`, `0-9`, `.`, `_`, and `-`, and may be at most 64 characters. IDs that loaded before this release but contain uppercase letters (e.g. `Lab-PC`) or leading punctuation (e.g. `_backup`, `-dev`) now fail validation and the relay refuses to start. There is no automatic normalization or migration: before upgrading, manually rewrite existing IDs in `config.yaml` / `targets.yaml` to lowercase slugs (e.g. `Lab-PC` → `lab-pc`). Device IDs are used in `/api/v1/devices/{id}` routes, so they must stay URL-safe.
 - **Breaking: device names are now required.** Every device must carry a non-empty `name` in `config.yaml` / `targets.yaml`; names that are empty or whitespace-only now fail validation and the relay refuses to start, and `POST`/`PUT /api/v1/devices` without a name is rejected with `400` (`device %q has empty name`). Previously only the WebUI form's `required` attribute kept empty names out of the browser flow; the config validator, SIGHUP reload, and device API now enforce it server-side. There is no fallback to the device ID: before upgrading, give every device an explicit display name.
 
+### Added
+
+- The device editor now exposes `vnc_server_type` as optional metadata, and the device table displays it when set (refactor-hardening C8, decision DEC5). It is informational only: proxying, pairing and validation ignore it.
+
+### Changed
+
+- `features.topology_map_enabled` and `features.novnc_enabled` are reserved no-ops until Phase 3 (the topology map and the `/ws/vnc/*` bridge do not exist). Enabling either now logs a load-time warning instead of silently doing nothing (refactor-hardening C8, finding F34).
+
+### Deprecated
+
+- **Top-level `targets_file` is deprecated in favor of `server.targets_file`** (refactor-hardening C12). The duplicated top-level `targets_file:` key still loads for backward compatibility, but the relay now warns at load time when it is the effective source, or when it is ignored because `server.targets_file` is set. Migrate by moving the value under `server:`; the top-level fallback will be removed in a future release.
+
+### Removed
+
+- Dead config APIs with no callers (refactor-hardening C7, finding F34): `Config.SetDevices`, `Config.ReloadTargets`, and `Config.SaveTargets` — device persistence goes through `ApplyDeviceTransaction`/`SaveTargetsFile` and SIGHUP reload through `Load` + `ApplyReload` — and `Pinger.ProbeDevice`, superseded by `ProbeDeviceNow`/`ProbeAll`. No production behavior change.
+
 ### Gate 0 — Phase 1 Audit Hardening
 
 > **Gate 0 status: code-complete; evidence not yet closed.** CI is green on `f9a6a65` (run 39535071455): amd64 test/race/vet, QEMU arm32, GOARM=6 QEMU, all cross-builds, govulncheck, fuzz, and the dev compose harness. The committed 24h soak artifact reports 2,920 stages, max RSS 10,084 KB, and no circuit breaker, but its producing runner has not yet been reconciled with `scripts/soak.sh`. Rated-load RSS (32 streams + 8 WebSocket clients) and the systemd `MemoryHigh=32M`/`MemoryMax=48M` chain remain unverified: no artifact exists, and the deployed unit used `GOMEMLIMIT=48MiB`/`MemoryMax=128M` with the memory cgroup unavailable. The Pi 1/Zero (ARMv6) physical soak is deferred pending hardware; the `GOARM=6` binary passes the QEMU arm/v7 + `GOARM=6` suite and starts on a Pi 2 (ARMv7) without `SIGILL`, and is expected to work on Pi 1, but the previous ARMv6 smoke-test RSS/stream numbers are retracted pending a reproducible transcript.

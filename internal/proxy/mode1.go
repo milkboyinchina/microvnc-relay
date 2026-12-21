@@ -204,26 +204,13 @@ func (m *Mode1Manager) handleClient(clientConn net.Conn, dev config.DeviceConfig
 	limits := settings.Limits
 	ConfigureTCPConn(clientConn, limits.TCPKeepAliveSec, limits.TCPUserTimeoutSec)
 
-	handshakeHeld := false
-	if m.handshakeSem != nil {
-		if !m.handshakeSem.TryAcquire() {
-			if m.admission != nil {
-				m.admission.RecordHandshakeRejection()
-			}
-			m.log.Warn("Mode 1 rejected: pending handshake cap reached",
-				"device_id", dev.ID,
-				"client_ip", clientConn.RemoteAddr().String(),
-			)
-			RejectConn(clientConn)
-			return
-		}
-		handshakeHeld = true
-	}
-	releaseHandshake := func() {
-		if handshakeHeld {
-			m.handshakeSem.Release()
-			handshakeHeld = false
-		}
+	releaseHandshake, ok := acquireHandshakeSlot(m.handshakeSem, m.admission, m.log, clientConn,
+		"Mode 1 rejected: pending handshake cap reached",
+		"device_id", dev.ID,
+		"client_ip", clientConn.RemoteAddr().String(),
+	)
+	if !ok {
+		return
 	}
 	defer releaseHandshake()
 

@@ -93,8 +93,18 @@ func TestValidationErrors(t *testing.T) {
 			{ID: "dev1", Name: "Dev One", Host: "10.0.0.1", Port: 5900, VirtualPort: 5910},
 			{ID: "dev2", Name: "Dev Two", Host: "10.0.0.2", Port: 5900, VirtualPort: 5910},
 		}
-		if err := cfg.Validate(); err == nil {
-			t.Errorf("Expected error for virtual port conflict, got nil")
+		err := cfg.Validate()
+		if err == nil {
+			t.Fatalf("Expected error for virtual port conflict, got nil")
+		}
+		// F57: the HTTP layer classifies conflicts with errors.Is, so the
+		// typed sentinel must match.
+		if !errors.Is(err, ErrConflict) {
+			t.Errorf("expected ErrConflict, got %v", err)
+		}
+		// DEC14: the operator-facing text must not change when the error is typed.
+		if want := `port collision: virtual_port 5910 conflict between device "dev1" and "dev2"`; err.Error() != want {
+			t.Errorf("message changed: got %q, want %q", err.Error(), want)
 		}
 	})
 
@@ -104,8 +114,15 @@ func TestValidationErrors(t *testing.T) {
 			{ID: "dev1", Name: "Dev One", Host: "10.0.0.1", Port: 5900, Mode2ID: 1234},
 			{ID: "dev2", Name: "Dev Two", Host: "10.0.0.2", Port: 5900, Mode2ID: 1234},
 		}
-		if err := cfg.Validate(); err == nil {
-			t.Errorf("Expected error for mode2 ID conflict, got nil")
+		err := cfg.Validate()
+		if err == nil {
+			t.Fatalf("Expected error for mode2 ID conflict, got nil")
+		}
+		if !errors.Is(err, ErrConflict) {
+			t.Errorf("expected ErrConflict, got %v", err)
+		}
+		if want := `mode2_id 1234 conflict between device "dev1" and "dev2"`; err.Error() != want {
+			t.Errorf("message changed: got %q, want %q", err.Error(), want)
 		}
 	})
 
@@ -143,6 +160,23 @@ func TestValidationErrors(t *testing.T) {
 	})
 }
 
+// TestConflictErrorMatchesThroughWrapping pins the F57 contract: handlers
+// classify with errors.Is, and Load wraps validation errors with %w
+// (config_load.go:91), so the sentinel must survive wrapping.
+func TestConflictErrorMatchesThroughWrapping(t *testing.T) {
+	base := &ConflictError{Message: "port collision: example"}
+	wrapped := fmt.Errorf("validate config: %w", base)
+	if !errors.Is(wrapped, ErrConflict) {
+		t.Fatalf("errors.Is(wrapped, ErrConflict) = false; err = %v", wrapped)
+	}
+	if wrapped.Error() != "validate config: port collision: example" {
+		t.Errorf("message changed: got %q", wrapped.Error())
+	}
+	if errors.Is(base, ErrPersistence) {
+		t.Error("ConflictError must not match ErrPersistence")
+	}
+}
+
 func TestAtomicSaveAndReload(t *testing.T) {
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "sub", "config.yaml")
@@ -176,18 +210,52 @@ func TestAtomicSaveAndReload(t *testing.T) {
 	}
 }
 
+// addOrUpdateDevice is the test-only replacement for the removed exported
+// Config.AddOrUpdateDevice mutator (R-C06). It stages the change through the
+// same ApplyDeviceTransaction path production uses, so validation and rollback
+// semantics stay identical.
+func addOrUpdateDevice(cfg *Config, dev DeviceConfig) error {
+	return cfg.ApplyDeviceTransaction(func(devices []DeviceConfig) ([]DeviceConfig, error) {
+		for i := range devices {
+			if devices[i].ID == dev.ID {
+				devices[i] = dev
+				return devices, nil
+			}
+		}
+		return append(devices, dev), nil
+	})
+}
+
+// deleteDevice is the test-only replacement for the removed exported
+// Config.DeleteDevice mutator (R-C06).
+func deleteDevice(cfg *Config, id string) bool {
+	removed := false
+	err := cfg.ApplyDeviceTransaction(func(devices []DeviceConfig) ([]DeviceConfig, error) {
+		out := devices[:0]
+		for _, d := range devices {
+			if d.ID == id {
+				removed = true
+				continue
+			}
+			out = append(out, d)
+		}
+		return out, nil
+	})
+	return err == nil && removed
+}
+
 func TestDeviceCRUD(t *testing.T) {
 	cfg := DefaultConfig()
 
 	// Add device
 	dev := DeviceConfig{ID: "dev-a", Name: "Dev A", Host: "192.168.1.10", Port: 5900, VirtualPort: 5915, Enabled: true}
-	if err := cfg.AddOrUpdateDevice(dev); err != nil {
+	if err := addOrUpdateDevice(cfg, dev); err != nil {
 		t.Fatalf("Add device failed: %v", err)
 	}
 
 	// Attempt to add a conflicting device on the same virtual_port -> must fail and roll back
 	conflictDev := DeviceConfig{ID: "dev-b", Name: "Dev B", Host: "192.168.1.11", Port: 5900, VirtualPort: 5915, Enabled: true}
-	if err := cfg.AddOrUpdateDevice(conflictDev); err == nil {
+	if err := addOrUpdateDevice(cfg, conflictDev); err == nil {
 		t.Fatalf("Expected port collision error when adding dev-b on port 5915")
 	}
 	if len(cfg.GetDevices()) != 1 {
@@ -200,7 +268,7 @@ func TestDeviceCRUD(t *testing.T) {
 
 	// Update device
 	dev.Port = 5901
-	if err := cfg.AddOrUpdateDevice(dev); err != nil {
+	if err := addOrUpdateDevice(cfg, dev); err != nil {
 		t.Fatalf("Update device failed: %v", err)
 	}
 	if d, ok := cfg.FindDevice("dev-a"); !ok || d.Port != 5901 {
@@ -208,11 +276,38 @@ func TestDeviceCRUD(t *testing.T) {
 	}
 
 	// Delete device
-	if !cfg.DeleteDevice("dev-a") {
+	if !deleteDevice(cfg, "dev-a") {
 		t.Errorf("DeleteDevice returned false for existing device")
 	}
 	if _, ok := cfg.FindDevice("dev-a"); ok {
 		t.Errorf("Device 'dev-a' still exists after deletion")
+	}
+}
+
+// TestDeviceVNCServerTypeBounds covers R-C02: the optional vnc_server_type
+// metadata is bounded like name/host so it cannot bloat persisted config or the
+// 1 Hz telemetry payload.
+func TestDeviceVNCServerTypeBounds(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Devices = []DeviceConfig{{
+		ID: "dev-a", Name: "Dev A", Host: "127.0.0.1", Port: 5900, Enabled: true,
+	}}
+
+	cfg.Devices[0].VNCServerType = strings.Repeat("x", maxDeviceVNCServerTypeLen)
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("vnc_server_type at the limit must be valid: %v", err)
+	}
+
+	cfg.Devices[0].VNCServerType = strings.Repeat("x", maxDeviceVNCServerTypeLen+1)
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "vnc_server_type") {
+		t.Fatalf("overlong vnc_server_type: err = %v, want a vnc_server_type bound error", err)
+	}
+
+	for _, bad := range []string{"bad\nvalue", "bad\x00value", "bad\tvalue"} {
+		cfg.Devices[0].VNCServerType = bad
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "vnc_server_type") {
+			t.Errorf("vnc_server_type %q: err = %v, want a control-character error", bad, err)
+		}
 	}
 }
 
@@ -555,6 +650,53 @@ logging:
 	}
 	if buf.Len() != 0 {
 		t.Errorf("expected no warning for an in-range value, got %q", buf.String())
+	}
+}
+
+// TestLoadWarnsOnReservedFeatureFlags covers C8/F34: topology_map_enabled and
+// novnc_enabled are reserved no-ops until Phase 3, so enabling either must
+// produce a load-time warning instead of silently doing nothing.
+func TestLoadWarnsOnReservedFeatureFlags(t *testing.T) {
+	dir := t.TempDir()
+
+	orig := warnWriter
+	var buf bytes.Buffer
+	warnWriter = &buf
+	defer func() { warnWriter = orig }()
+
+	configPath := filepath.Join(dir, "reserved.yaml")
+	configYAML := `
+features:
+  topology_map_enabled: true
+  novnc_enabled: true
+`
+	if err := os.WriteFile(configPath, []byte(configYAML), 0600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	if _, err := Load(configPath); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	out := buf.String()
+	for _, key := range []string{"topology_map_enabled", "novnc_enabled"} {
+		if !strings.Contains(out, key) {
+			t.Errorf("expected a reserved no-op warning for %s, got %q", key, out)
+		}
+	}
+	if !strings.Contains(out, "reserved no-op") {
+		t.Errorf("expected the warnings to say reserved no-op, got %q", out)
+	}
+
+	// The defaults (both false) must stay silent.
+	buf.Reset()
+	cleanPath := filepath.Join(dir, "clean.yaml")
+	if err := os.WriteFile(cleanPath, []byte("telemetry:\n  broadcast_interval_sec: 1\n"), 0600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	if _, err := Load(cleanPath); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("expected no warning with reserved flags disabled, got %q", buf.String())
 	}
 }
 
@@ -1120,5 +1262,79 @@ func TestAllowInsecureBindRoundTrip(t *testing.T) {
 	}
 	if !reloaded.Security.AllowInsecureBind {
 		t.Error("allow_insecure_bind lost across Save/Load")
+	}
+}
+
+// TestLoadWarnsOnDeprecatedTopLevelTargetsFile covers C12: the top-level
+// targets_file key is deprecated in favor of server.targets_file. It still
+// loads during the migration window, but Load must warn when it is the
+// effective source or when it is ignored because server.targets_file is set.
+func TestLoadWarnsOnDeprecatedTopLevelTargetsFile(t *testing.T) {
+	dir := t.TempDir()
+
+	orig := warnWriter
+	var buf bytes.Buffer
+	warnWriter = &buf
+	defer func() { warnWriter = orig }()
+
+	// 1. Legacy-only key: still loaded (migration window), but warned.
+	configPath := filepath.Join(dir, "legacy.yaml")
+	configYAML := `
+targets_file: "legacy-targets.yaml"
+`
+	if err := os.WriteFile(configPath, []byte(configYAML), 0600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load legacy targets_file: %v", err)
+	}
+	if want := filepath.Join(dir, "legacy-targets.yaml"); cfg.TargetsPath() != want {
+		t.Errorf("targets path = %q, want %q (legacy key must still resolve)", cfg.TargetsPath(), want)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "deprecated") || !strings.Contains(out, "legacy-targets.yaml") {
+		t.Errorf("expected a deprecation warning naming the legacy key, got %q", out)
+	}
+
+	// 2. Both keys set: server.targets_file wins, the legacy key is ignored,
+	// and the warning names both keys.
+	buf.Reset()
+	bothPath := filepath.Join(dir, "both.yaml")
+	bothYAML := `
+targets_file: "legacy-targets.yaml"
+server:
+  targets_file: "server-targets.yaml"
+`
+	if err := os.WriteFile(bothPath, []byte(bothYAML), 0600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg2, err := Load(bothPath)
+	if err != nil {
+		t.Fatalf("Load both keys: %v", err)
+	}
+	if want := filepath.Join(dir, "server-targets.yaml"); cfg2.TargetsPath() != want {
+		t.Errorf("targets path = %q, want %q (server.targets_file must win)", cfg2.TargetsPath(), want)
+	}
+	out = buf.String()
+	if !strings.Contains(out, "deprecated") || !strings.Contains(out, "ignored") {
+		t.Errorf("expected an ignored-key deprecation warning, got %q", out)
+	}
+
+	// 3. server.targets_file only: no deprecation warning.
+	buf.Reset()
+	cleanPath := filepath.Join(dir, "clean.yaml")
+	cleanYAML := `
+server:
+  targets_file: "server-targets.yaml"
+`
+	if err := os.WriteFile(cleanPath, []byte(cleanYAML), 0600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	if _, err := Load(cleanPath); err != nil {
+		t.Fatalf("Load clean config: %v", err)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("expected no warning for server.targets_file only, got %q", buf.String())
 	}
 }

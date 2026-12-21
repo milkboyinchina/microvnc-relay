@@ -656,6 +656,13 @@ func TestWSHubPerIPSlotReleaseOnEviction(t *testing.T) {
 		t.Fatal("second websocket was not upgraded")
 	}
 
+	// HandleUpgrade flushes the 101 before registering the client and evicting
+	// the oldest one, so the handshake can return while the eviction is still
+	// in flight. Wait for the settled state before asserting (R-C05). The
+	// production ordering is intentionally left unchanged in this fix-up.
+	waitForHubCondition(t, "eviction settled", func() bool {
+		return hub.ClientCount() == 1 && hubPerIPSlots(hub) == 1
+	})
 	if got := hub.ClientCount(); got != 1 {
 		t.Fatalf("clients = %d, want 1 after eviction", got)
 	}

@@ -157,9 +157,19 @@ func TestPingerOnlineOfflineAndPruning(t *testing.T) {
 		t.Fatalf("expected dev-mode2 with pending server to be online, got %+v", stMode2)
 	}
 
-	// Remove dev-offline and verify ProbeAll prunes it from the map
-	if !cfg.DeleteDevice("dev-offline") {
-		t.Fatal("DeleteDevice('dev-offline') returned false")
+	// Remove dev-offline and verify ProbeAll prunes it from the map. Use the
+	// production transaction path: the exported test-only mutators were
+	// removed (R-C06).
+	if err := cfg.ApplyDeviceTransaction(func(devices []config.DeviceConfig) ([]config.DeviceConfig, error) {
+		out := devices[:0]
+		for _, d := range devices {
+			if d.ID != "dev-offline" {
+				out = append(out, d)
+			}
+		}
+		return out, nil
+	}); err != nil {
+		t.Fatalf("remove dev-offline: %v", err)
 	}
 	pinger.ProbeAll()
 	if _, stillExists := pinger.GetStatus("dev-offline"); stillExists {

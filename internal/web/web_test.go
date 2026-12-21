@@ -14,6 +14,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -122,14 +124,16 @@ func TestStaticAssetsServing(t *testing.T) {
 		t.Fatalf("expected 200 OK for style.css, got %d", respCSS.StatusCode)
 	}
 
-	// 3. GET /app.js
-	respJS, err := http.Get(addr + "/app.js")
-	if err != nil {
-		t.Fatalf("GET /app.js: %v", err)
-	}
-	defer respJS.Body.Close()
-	if respJS.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 OK for app.js, got %d", respJS.StatusCode)
+	// 3. GET /app.js and its ES module dependencies
+	for _, asset := range []string{"/app.js", "/util.js", "/api.js"} {
+		respJS, err := http.Get(addr + asset)
+		if err != nil {
+			t.Fatalf("GET %s: %v", asset, err)
+		}
+		if respJS.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 OK for %s, got %d", asset, respJS.StatusCode)
+		}
+		_ = respJS.Body.Close()
 	}
 }
 
@@ -240,7 +244,8 @@ func TestDeviceCRUDAndMetricsEndpoints(t *testing.T) {
 		t.Fatalf("expected 2 devices in cfg, got %d", len(cfg.GetDevices()))
 	}
 
-	// 2b. POST /api/v1/devices with colliding virtual_port -> 409 Conflict
+	// 2b. POST /api/v1/devices with colliding virtual_port -> 409 Conflict.
+	// This exercises the typed config.ErrConflict mapping (no message matching).
 	conflictDev := config.DeviceConfig{
 		ID:          "kiosk-conflict",
 		Name:        "Kiosk Conflict",
@@ -853,6 +858,250 @@ func TestDeviceRoutesRejectExtraSegments(t *testing.T) {
 	}
 }
 
+// TestRouteMethodMatrix covers C6/F56: every registered path answers an
+// unsupported method with the unified JSON 405 envelope plus an Allow header,
+// and unknown API paths are JSON 404s instead of static-file text.
+func TestRouteMethodMatrix(t *testing.T) {
+	server, _, _, _ := setupTestWebServer(t, false)
+	defer server.Stop(context.Background())
+	addr := "http://" + server.Addr()
+
+	cases := []struct {
+		method string
+		path   string
+		want   int
+		allow  string
+	}{
+		{http.MethodPost, "/api/v1/auth/status", http.StatusMethodNotAllowed, "GET"},
+		{http.MethodGet, "/api/v1/auth/setup", http.StatusMethodNotAllowed, "POST"},
+		{http.MethodGet, "/api/v1/login", http.StatusMethodNotAllowed, "POST"},
+		{http.MethodGet, "/api/v1/logout", http.StatusMethodNotAllowed, "POST"},
+		{http.MethodDelete, "/api/v1/auth/password", http.StatusMethodNotAllowed, "POST"},
+		{http.MethodPost, "/api/v1/audit", http.StatusMethodNotAllowed, "GET"},
+		{http.MethodPut, "/api/v1/devices", http.StatusMethodNotAllowed, "GET, POST"},
+		{http.MethodPatch, "/api/v1/devices/lab-rpi", http.StatusMethodNotAllowed, "PUT, DELETE"},
+		{http.MethodGet, "/api/v1/devices/lab-rpi/test", http.StatusMethodNotAllowed, "POST"},
+		{http.MethodPost, "/api/v1/sessions", http.StatusMethodNotAllowed, "GET"},
+		{http.MethodGet, "/api/v1/sessions/sess-1", http.StatusMethodNotAllowed, "DELETE"},
+		{http.MethodPost, "/api/v1/metrics", http.StatusMethodNotAllowed, "GET"},
+		{http.MethodPost, "/api/v1/logs", http.StatusMethodNotAllowed, "GET"},
+		{http.MethodGet, "/api/v1/system/reset-counters", http.StatusMethodNotAllowed, "POST"},
+		// Unknown API paths are JSON, not the static file server's text 404.
+		{http.MethodGet, "/api/v1/does-not-exist", http.StatusNotFound, ""},
+	}
+
+	for _, tc := range cases {
+		req, err := http.NewRequest(tc.method, addr+tc.path, nil)
+		if err != nil {
+			t.Fatalf("%s %s: %v", tc.method, tc.path, err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", tc.method, tc.path, err)
+		}
+		if resp.StatusCode != tc.want {
+			t.Errorf("%s %s: status %d, want %d", tc.method, tc.path, resp.StatusCode, tc.want)
+		}
+		if got := resp.Header.Get("Allow"); got != tc.allow {
+			t.Errorf("%s %s: Allow %q, want %q", tc.method, tc.path, got, tc.allow)
+		}
+		if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+			t.Errorf("%s %s: Cache-Control %q, want no-store", tc.method, tc.path, got)
+		}
+		if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+			t.Errorf("%s %s: Content-Type %q, want JSON", tc.method, tc.path, ct)
+		}
+		var body map[string]string
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || body["error"] == "" {
+			t.Errorf("%s %s: want JSON error envelope, got %v (decode err %v)", tc.method, tc.path, body, err)
+		}
+		_ = resp.Body.Close()
+	}
+}
+
+// TestRouteMethodMatrixRequiresAuth covers R-C01: with auth enabled, the
+// method-less 405 fallback on protected routes is gated by RequireAuth, so an
+// unauthenticated wrong-method request gets 401 like the subtree fallbacks.
+// After authentication the response is still the JSON 405 + exact Allow.
+func TestRouteMethodMatrixRequiresAuth(t *testing.T) {
+	server, _, _, _ := setupTestWebServer(t, true)
+	defer server.Stop(context.Background())
+	addr := "http://" + server.Addr()
+
+	// Unauthenticated: protected wrong-method requests are 401, never 405,
+	// and must not leak the Allow header.
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPut, "/api/v1/devices"},
+		{http.MethodPatch, "/api/v1/devices/lab-rpi"},
+		{http.MethodGet, "/api/v1/sessions/sess-1"},
+		{http.MethodGet, "/api/v1/devices/lab-rpi/extra"}, // subtree fallback
+	} {
+		req, err := http.NewRequest(tc.method, addr+tc.path, nil)
+		if err != nil {
+			t.Fatalf("%s %s: %v", tc.method, tc.path, err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", tc.method, tc.path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("%s %s without session: status %d, want 401", tc.method, tc.path, resp.StatusCode)
+		}
+		if allow := resp.Header.Get("Allow"); allow != "" {
+			t.Errorf("%s %s without session: Allow %q leaked, want empty", tc.method, tc.path, allow)
+		}
+	}
+
+	// Public routes keep their unauthenticated 405 + Allow.
+	reqPub, _ := http.NewRequest(http.MethodPost, addr+"/api/v1/auth/status", nil)
+	respPub, err := http.DefaultClient.Do(reqPub)
+	if err != nil {
+		t.Fatalf("POST /api/v1/auth/status: %v", err)
+	}
+	_ = respPub.Body.Close()
+	if respPub.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("public wrong method: status %d, want 405", respPub.StatusCode)
+	}
+
+	// Authenticated: the same requests reach the fallback and keep JSON 405 + Allow.
+	token, err := server.auth.CreateSession("admin")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	cookie := &http.Cookie{Name: server.auth.ActiveSessionCookieName(), Value: token}
+	for _, tc := range []struct {
+		method string
+		path   string
+		allow  string
+	}{
+		{http.MethodPut, "/api/v1/devices", "GET, POST"},
+		{http.MethodPatch, "/api/v1/devices/lab-rpi", "PUT, DELETE"},
+		{http.MethodGet, "/api/v1/sessions/sess-1", "DELETE"},
+	} {
+		req, err := http.NewRequest(tc.method, addr+tc.path, nil)
+		if err != nil {
+			t.Fatalf("%s %s: %v", tc.method, tc.path, err)
+		}
+		req.AddCookie(cookie)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", tc.method, tc.path, err)
+		}
+		if resp.StatusCode != http.StatusMethodNotAllowed {
+			t.Errorf("%s %s with session: status %d, want 405", tc.method, tc.path, resp.StatusCode)
+		}
+		if got := resp.Header.Get("Allow"); got != tc.allow {
+			t.Errorf("%s %s with session: Allow %q, want %q", tc.method, tc.path, got, tc.allow)
+		}
+		var body map[string]string
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || body["error"] == "" {
+			t.Errorf("%s %s with session: want JSON error envelope, got %v (decode err %v)", tc.method, tc.path, body, err)
+		}
+		_ = resp.Body.Close()
+	}
+}
+
+// TestDeviceVNCServerTypeRejected covers R-C02 at the API boundary: an
+// overlong or control-character vnc_server_type is rejected with 400 and is
+// never persisted.
+func TestDeviceVNCServerTypeRejected(t *testing.T) {
+	server, cfg, _, _ := setupTestWebServer(t, false)
+	defer server.Stop(context.Background())
+	addr := "http://" + server.Addr()
+
+	for i, bad := range []string{strings.Repeat("x", 65), "bad\nvalue"} {
+		dev := config.DeviceConfig{
+			ID: fmt.Sprintf("vnc-type-%d", i), Name: "VNC Type", Host: "127.0.0.1",
+			Port: 5900, VNCServerType: bad, Enabled: true,
+		}
+		body, _ := json.Marshal(dev)
+		resp, err := http.Post(addr+"/api/v1/devices", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("POST device: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("vnc_server_type %q: status %d, want 400", bad, resp.StatusCode)
+		}
+		if _, ok := cfg.FindDevice(dev.ID); ok {
+			t.Fatalf("vnc_server_type %q: rejected device was persisted", bad)
+		}
+	}
+}
+
+// TestDeviceMutationsAreSerialized covers C2/F33: snapshot -> persist ->
+// activate -> rollback runs as one serialized unit, so concurrent admin
+// mutations never overlap inside the transaction.
+func TestDeviceMutationsAreSerialized(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Server.WebBind = "127.0.0.1:0"
+	cfg.Features.WebUIEnabled = true
+	cfg.Security.AuthEnabled = false
+	cfg.Devices = nil
+
+	var active, maxActive atomic.Int32
+	reloader := func([]config.DeviceConfig) error {
+		n := active.Add(1)
+		for {
+			cur := maxActive.Load()
+			if n <= cur || maxActive.CompareAndSwap(cur, n) {
+				break
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+		active.Add(-1)
+		return nil
+	}
+
+	meter := proxy.NewTrafficMeter(false)
+	appLogger, err := logger.New(cfg.Logging, io.Discard)
+	if err != nil {
+		t.Fatalf("logger.New: %v", err)
+	}
+	pinger := telemetry.NewPinger(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil)
+	server, err := NewServer(cfg, "", meter, pinger, appLogger, reloader, "test")
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := server.Start(); err != nil {
+		t.Fatalf("server.Start: %v", err)
+	}
+	defer server.Stop(context.Background())
+	addr := "http://" + server.Addr()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			dev := config.DeviceConfig{
+				ID:          fmt.Sprintf("serial-%d", i),
+				Name:        fmt.Sprintf("Serial %d", i),
+				Host:        "127.0.0.1",
+				Port:        5900,
+				VirtualPort: 6200 + i,
+				Enabled:     true,
+			}
+			body, _ := json.Marshal(dev)
+			resp, err := http.Post(addr+"/api/v1/devices", "application/json", bytes.NewReader(body))
+			if err != nil {
+				t.Errorf("POST device %d: %v", i, err)
+				return
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusCreated {
+				t.Errorf("POST device %d: status %d, want 201", i, resp.StatusCode)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if got := maxActive.Load(); got != 1 {
+		t.Fatalf("device transactions overlapped: max concurrent activations = %d, want 1", got)
+	}
+}
+
 func TestDeviceMaxDevicesEnforcedByAPI(t *testing.T) {
 	server, cfg, _, _ := setupTestWebServerWithConfig(t, false, func(cfg *config.Config) {
 		// The default device list already has one entry.
@@ -932,6 +1181,71 @@ func TestDeviceAPIRejectsEmptyName(t *testing.T) {
 	if dev, ok := cfg.FindDevice("lab-rpi"); !ok || dev.Name != "Lab Pi" {
 		t.Fatalf("rejected PUT mutated the device: %+v ok=%v", dev, ok)
 	}
+}
+
+// TestDeviceAPIVNCServerTypeMetadata covers C8/DEC5: vnc_server_type is
+// optional display metadata. It must round-trip through device create/update
+// and the devices list without touching the routing fields.
+func TestDeviceAPIVNCServerTypeMetadata(t *testing.T) {
+	server, cfg, _, _ := setupTestWebServer(t, false)
+	defer server.Stop(context.Background())
+	addr := "http://" + server.Addr()
+
+	dev := config.DeviceConfig{
+		ID: "meta-dev", Name: "Metadata Dev", Host: "127.0.0.1", Port: 5900,
+		VNCServerType: "x11vnc", Enabled: true,
+	}
+	body, _ := json.Marshal(dev)
+	resp, err := http.Post(addr+"/api/v1/devices", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("POST device: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST device: got %d, want %d", resp.StatusCode, http.StatusCreated)
+	}
+	if stored, ok := cfg.FindDevice("meta-dev"); !ok || stored.VNCServerType != "x11vnc" {
+		t.Fatalf("stored device lost vnc_server_type: %+v ok=%v", stored, ok)
+	}
+
+	// PUT updates the metadata and keeps the routing fields.
+	dev.VNCServerType = "tightvnc"
+	body, _ = json.Marshal(dev)
+	req, _ := http.NewRequest(http.MethodPut, addr+"/api/v1/devices/meta-dev", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	respPut, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("PUT device: %v", err)
+	}
+	respPut.Body.Close()
+	if respPut.StatusCode != http.StatusOK {
+		t.Fatalf("PUT device: got %d, want %d", respPut.StatusCode, http.StatusOK)
+	}
+	if stored, ok := cfg.FindDevice("meta-dev"); !ok || stored.VNCServerType != "tightvnc" {
+		t.Fatalf("PUT did not update vnc_server_type: %+v ok=%v", stored, ok)
+	}
+
+	// GET /api/v1/devices returns the metadata to the UI.
+	respList, err := http.Get(addr + "/api/v1/devices")
+	if err != nil {
+		t.Fatalf("GET devices: %v", err)
+	}
+	defer respList.Body.Close()
+	var list struct {
+		Devices []config.DeviceConfig `json:"devices"`
+	}
+	if err := json.NewDecoder(respList.Body).Decode(&list); err != nil {
+		t.Fatalf("decode devices: %v", err)
+	}
+	for _, d := range list.Devices {
+		if d.ID == "meta-dev" {
+			if d.VNCServerType != "tightvnc" {
+				t.Errorf("list vnc_server_type = %q; want tightvnc", d.VNCServerType)
+			}
+			return
+		}
+	}
+	t.Fatal("meta-dev not returned by GET /api/v1/devices")
 }
 
 // TestValidDeviceIDRequiresLowercaseSlug covers R-10: the route/API check and
@@ -1465,6 +1779,36 @@ func TestPasswordChangeEndpointRateLimited(t *testing.T) {
 	}
 }
 
+// TestSessionExtraSegmentDeleteAudits covers R-C03: a DELETE with extra path
+// segments keeps the 404 answer but is still recorded in the audit ring
+// (the {id} pattern cannot match, so it must not bypass disconnectSession).
+func TestSessionExtraSegmentDeleteAudits(t *testing.T) {
+	server, _, _, _ := setupTestWebServer(t, false)
+	defer server.Stop(context.Background())
+	addr := "http://" + server.Addr()
+
+	req, err := http.NewRequest(http.MethodDelete, addr+"/api/v1/sessions/extra/segment", nil)
+	if err != nil {
+		t.Fatalf("build DELETE: %v", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("DELETE: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", resp.StatusCode)
+	}
+
+	entries := server.api.audit.Snapshot()
+	for _, entry := range entries {
+		if entry.Action == "session_disconnect" && entry.Target == "extra/segment" && entry.Outcome == "not_found" {
+			return
+		}
+	}
+	t.Fatalf("missing session_disconnect/extra/segment/not_found audit entry: %+v", entries)
+}
+
 // TestAuditRing covers B10: fixed-capacity overwrite, bounded fields, and the
 // authenticated /api/v1/audit endpoint recording login outcomes.
 func TestAuditRing(t *testing.T) {
@@ -1656,12 +2000,18 @@ func TestSecurityUIMarkers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read index.html: %v", err)
 	}
-	jsData, err := os.ReadFile("../../web/dist/app.js")
-	if err != nil {
-		t.Fatalf("read app.js: %v", err)
-	}
 	html := string(htmlData)
-	js := string(jsData)
+
+	// C10/DEC1: the dashboard is three ES modules loaded directly by
+	// index.html - no bundler and no build step.
+	js := ""
+	for _, name := range []string{"app.js", "util.js", "api.js"} {
+		data, err := os.ReadFile(filepath.Join("../../web/dist", name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		js += string(data)
+	}
 
 	for _, marker := range []string{
 		`id="auth-disabled-banner"`,
@@ -1671,6 +2021,7 @@ func TestSecurityUIMarkers(t *testing.T) {
 		`id="password-form"`,
 		`minlength="10"`,
 		`maxlength="72"`,
+		`<script type="module" src="/app.js"></script>`,
 	} {
 		if !strings.Contains(html, marker) {
 			t.Errorf("index.html is missing %s", marker)
@@ -1682,9 +2033,12 @@ func TestSecurityUIMarkers(t *testing.T) {
 		"isLoopbackHost",
 		"passwordByteLength",
 		"secure_cookies",
+		"setUnauthorizedHandler",
+		"export function formatBytes",
+		"export async function apiFetch",
 	} {
 		if !strings.Contains(js, marker) {
-			t.Errorf("app.js is missing %s", marker)
+			t.Errorf("frontend modules are missing %s", marker)
 		}
 	}
 }

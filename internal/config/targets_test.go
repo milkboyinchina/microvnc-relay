@@ -14,12 +14,13 @@ func TestStandaloneTargetsLoadAndSave(t *testing.T) {
 
 	devices := []DeviceConfig{
 		{
-			ID:          "test-pi",
-			Name:        "Test Pi",
-			Host:        "192.168.1.100",
-			Port:        5900,
-			VirtualPort: 5915,
-			Enabled:     true,
+			ID:            "test-pi",
+			Name:          "Test Pi",
+			Host:          "192.168.1.100",
+			Port:          5900,
+			VirtualPort:   5915,
+			VNCServerType: "x11vnc",
+			Enabled:       true,
 		},
 		{
 			ID:      "test-mode2",
@@ -43,6 +44,9 @@ func TestStandaloneTargetsLoadAndSave(t *testing.T) {
 	}
 	if loaded[0].ID != "test-pi" || loaded[1].Mode2ID != 9999 {
 		t.Errorf("unexpected loaded targets content: %+v", loaded)
+	}
+	if loaded[0].VNCServerType != "x11vnc" {
+		t.Errorf("vnc_server_type lost across Save/Load: %q", loaded[0].VNCServerType)
 	}
 }
 

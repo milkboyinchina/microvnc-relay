@@ -15,11 +15,11 @@ features:
   webui_enabled: true
 
   # Interactive visual network topology map (SVG/Canvas node graph)
-  # Reserved for Phase 3; the map is not implemented yet.
+  # Reserved for Phase 3: a no-op today. Enabling it logs a load-time warning.
   topology_map_enabled: false
 
   # In-browser noVNC HTML5 viewer and WebSocket-to-TCP bridge (/ws/vnc/*)
-  # Reserved for Phase 3; the bridge is not implemented yet.
+  # Reserved for Phase 3: a no-op today. Enabling it logs a load-time warning.
   novnc_enabled: false
 
   # Mode 1: Generic TCP port-forwarding (virtual_port -> host:port)
@@ -47,6 +47,12 @@ server:
   # Keeping targets in targets.yaml allows modifying devices via WebUI or CLI
   # without ever touching or risking corruption of your daemon config.
   # Reload targets on the fly: microvnc-relay --reload (or systemctl reload)
+  #
+  # DEPRECATED: a duplicated top-level `targets_file:` key (outside `server:`)
+  # is still loaded as a fallback, but it is deprecated: the relay warns at
+  # load time when it is used or when it is ignored because this key is set.
+  # Use only server.targets_file; the top-level fallback will be removed in a
+  # future release.
   targets_file: "targets.yaml"
 
   # WebUI & API listener (Ignored if features.webui_enabled is false)
@@ -193,7 +199,9 @@ telemetry:
 # and single-file deployments.
 #
 # Mode 1: virtual_port -> host:port works for any TCP (VNC 5900, RDP 3389,
-# SSH 22, SMB 445/tcp). mode2_id / vnc_server_type are VNC-only.
+# SSH 22, SMB 445/tcp). mode2_id is VNC-only. vnc_server_type is optional
+# display metadata for the WebUI (e.g. x11vnc, tightvnc, realvnc); it never
+# changes relay behavior (DEC5).
 # TCP-only: no UDP, no load balancing (1:1 mapping), no TLS termination.
 # ==============================================================================
 devices:

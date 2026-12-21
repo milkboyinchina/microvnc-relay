@@ -413,19 +413,6 @@ func (p *Pinger) ProbeDeviceNow(dev config.DeviceConfig) (DeviceProbeStatus, err
 	return p.probeDevice(dev), nil
 }
 
-// ProbeDevice executes a synchronous probe for tests and legacy callers. All
-// production probe sources use ProbeDeviceNow, TriggerSweep, or the scheduler.
-func (p *Pinger) ProbeDevice(dev config.DeviceConfig) DeviceProbeStatus {
-	select {
-	case p.probeSem <- struct{}{}:
-	case <-p.stopCh:
-		return DeviceProbeStatus{DeviceID: dev.ID, LastChecked: p.nowFn()}
-	}
-	defer func() { <-p.probeSem }()
-
-	return p.probeDevice(dev)
-}
-
 func (p *Pinger) probeDevice(dev config.DeviceConfig) DeviceProbeStatus {
 	timeout := time.Duration(p.cfg.Runtime().Limits.DialTimeoutSec) * time.Second
 	if timeout <= 0 || timeout > 5*time.Second {
