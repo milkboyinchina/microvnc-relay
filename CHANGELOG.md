@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Dead config APIs with no callers (refactor-hardening C7, finding F34): `Config.SetDevices`, `Config.ReloadTargets`, and `Config.SaveTargets` — device persistence goes through `ApplyDeviceTransaction`/`SaveTargetsFile` and SIGHUP reload through `Load` + `ApplyReload` — and `Pinger.ProbeDevice`, superseded by `ProbeDeviceNow`/`ProbeAll`. No production behavior change.
 
+### Security
+
+- Go toolchain bumped to 1.26.12 (`go.mod`) to clear four Go standard-library `net/http` vulnerabilities reported by govulncheck v1.11.0: GO-2026-7052, GO-2026-7051, GO-2026-7049 and GO-2026-6859. No application code change.
+
 ### Gate 0 — Phase 1 Audit Hardening
 
 > **Gate 0 status: code-complete; evidence not yet closed.** CI is green on `f9a6a65` (run 39535071455): amd64 test/race/vet, QEMU arm32, GOARM=6 QEMU, all cross-builds, govulncheck, fuzz, and the dev compose harness. The committed 24h soak artifact reports 2,920 stages, max RSS 10,084 KB, and no circuit breaker, but its producing runner has not yet been reconciled with `scripts/soak.sh`. Rated-load RSS (32 streams + 8 WebSocket clients) and the systemd `MemoryHigh=32M`/`MemoryMax=48M` chain remain unverified: no artifact exists, and the deployed unit used `GOMEMLIMIT=48MiB`/`MemoryMax=128M` with the memory cgroup unavailable. The Pi 1/Zero (ARMv6) physical soak is deferred pending hardware; the `GOARM=6` binary passes the QEMU arm/v7 + `GOARM=6` suite and starts on a Pi 2 (ARMv7) without `SIGILL`, and is expected to work on Pi 1, but the previous ARMv6 smoke-test RSS/stream numbers are retracted pending a reproducible transcript.
