@@ -40,15 +40,15 @@
         <span class="pill-value" id="rate-summary-val">RX: 0 B/s | TX: 0 B/s</span>
       </div>
       <button class="btn btn-outline" id="btn-reset-counters" title="Reset byte counters and 24h history">Reset Meters</button>
-      <button class="btn btn-outline" id="btn-signin" style="display: none;">Sign In</button>
-      <button class="btn btn-outline" id="btn-account" style="display: none;">Account</button>
-      <button class="btn btn-outline danger" id="btn-logout" style="display: none;">Logout</button>
+      <button class="btn btn-outline is-hidden" id="btn-signin">Sign In</button>
+      <button class="btn btn-outline is-hidden" id="btn-account">Account</button>
+      <button class="btn btn-outline danger is-hidden" id="btn-logout">Logout</button>
     </div>
   </header>
 
   <main class="container" id="main-content" tabindex="-1">
     <!-- Security posture warnings (auth disabled / network-exposed) -->
-    <div class="banner warning" id="auth-disabled-banner" style="display: none;">
+    <div class="banner warning is-hidden" id="auth-disabled-banner">
       <strong id="auth-banner-title">Authentication is disabled.</strong>
       <span id="auth-disabled-detail">Anyone who can reach this port has full control of the relay.</span>
     </div>
@@ -250,7 +250,7 @@
   </main>
 
   <!-- Add / Edit Device Modal -->
-  <div class="modal-backdrop" id="device-modal" style="display: none;">
+  <div class="modal-backdrop is-hidden" id="device-modal">
     <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="device-modal-title" tabindex="-1">
       <div class="modal-header">
         <h3 id="device-modal-title">Add VNC Target</h3>
@@ -261,7 +261,7 @@
       <form id="device-form" autocomplete="off" novalidate>
         <div class="modal-body">
           <input type="hidden" id="form-is-edit" value="false">
-          <div class="alert danger" id="device-form-error" role="alert" style="display: none;"></div>
+          <div class="alert danger is-hidden" id="device-form-error" role="alert"></div>
           <div class="form-group">
             <label for="form-dev-id">Device ID (Unique Slug)</label>
             <input type="text" id="form-dev-id" class="form-control" placeholder="e.g. pi2-workbench" required
@@ -324,14 +324,14 @@
   </div>
 
   <!-- Login Modal -->
-  <div class="modal-backdrop" id="login-modal" style="display: none;">
+  <div class="modal-backdrop is-hidden" id="login-modal">
     <div class="modal-dialog modal-sm" role="dialog" aria-modal="true" aria-labelledby="login-modal-title" tabindex="-1">
       <div class="modal-header">
         <h3 id="login-modal-title">Authentication Required</h3>
       </div>
       <form id="login-form">
         <div class="modal-body">
-          <div class="alert danger" id="login-error" role="alert" style="display: none;">Invalid credentials</div>
+          <div class="alert danger is-hidden" id="login-error" role="alert">Invalid credentials</div>
           <div class="form-group">
             <label for="login-username">Username</label>
             <input type="text" id="login-username" class="form-control" required autocomplete="username">
@@ -349,20 +349,20 @@
   </div>
 
   <!-- First-Run Setup Modal -->
-  <div class="modal-backdrop" id="setup-modal" style="display: none;">
+  <div class="modal-backdrop is-hidden" id="setup-modal">
     <div class="modal-dialog modal-sm" role="dialog" aria-modal="true" aria-labelledby="setup-modal-title" tabindex="-1">
       <div class="modal-header">
         <h3 id="setup-modal-title">Initial Admin Setup</h3>
       </div>
       <form id="setup-form">
         <div class="modal-body">
-          <p class="text-muted" style="font-size: 13px;">Create an administrator username and password to secure your relay.</p>
-          <p class="text-muted" style="font-size: 12px;">
+          <p class="text-muted setup-hint">Create an administrator username and password to secure your relay.</p>
+          <p class="text-muted setup-note">
             First-run setup requires the one-time token printed at startup. Read it with
             <code>journalctl -u microvnc-relay</code> or <code>docker logs &lt;container&gt;</code>.
             The token is never shown again after setup completes.
           </p>
-          <div class="alert danger" id="setup-error" role="alert" style="display: none;"></div>
+          <div class="alert danger is-hidden" id="setup-error" role="alert"></div>
           <div class="form-group">
             <label for="setup-token">One-Time Setup Token</label>
             <input type="password" id="setup-token" class="form-control" required autocomplete="off" spellcheck="false" placeholder="Token from journalctl / docker logs">
@@ -388,7 +388,7 @@
   </div>
 
   <!-- Account / Change Password Modal -->
-  <div class="modal-backdrop" id="password-modal" style="display: none;">
+  <div class="modal-backdrop is-hidden" id="password-modal">
     <div class="modal-dialog modal-sm" role="dialog" aria-modal="true" aria-labelledby="password-modal-title" tabindex="-1">
       <div class="modal-header">
         <h3 id="password-modal-title">Change Password</h3>
@@ -396,7 +396,7 @@
       </div>
       <form id="password-form">
         <div class="modal-body">
-          <div class="alert danger" id="password-error" role="alert" style="display: none;"></div>
+          <div class="alert danger is-hidden" id="password-error" role="alert"></div>
           <div class="form-group">
             <label for="password-current">Current Password</label>
             <input type="password" id="password-current" class="form-control" required autocomplete="current-password">

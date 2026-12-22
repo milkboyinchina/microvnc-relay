@@ -36,9 +36,9 @@ The project is organized into **4 incremental phases plus a Gate 0 hardening pas
   - [x] Dual-file configuration (`config.yaml` for static daemon settings, `targets.yaml` for dynamic targets) with atomic writes and backward compatibility.
   - [x] Live CLI hot-reload (`microvnc-relay --reload` / `-r` via PID file + `SIGHUP`) and `--check-config` validator.
   - [x] Static cross-service port collision validation (`web_bind`, `mode2` ports, duplicate `virtual_port`) + runtime OS `EADDRINUSE` tracking (`bind_errors`) across CLI, `systemd`, and WebUI.
-  - [x] First-run WebUI admin credential setup (`auth.json` with `bcrypt`, **no default credentials**) and bounded in-memory brute-force rate limiter (`LoginRateLimiter`: 5 failures/5m ➔ 15m `HTTP 429` lockout; progressive-delay attempts are rejected immediately with `429` + `Retry-After` — no handler sleeps).
-  - [x] Fixed-capacity circular ring buffers for event logs (500 lines) and 24h telemetry history (1,440 slots).
-  - [x] Embedded dark-mode WebUI dashboard (~47 KB raw / ~11 KB gzipped vanilla JS/CSS) with 1Hz WebSocket telemetry, device CRUD, and live toast notifications.
+  - [x] First-run WebUI admin credential setup (`auth.json` with `bcrypt`, **no default credentials**) and bounded in-memory brute-force rate limiter (`LoginRateLimiter`: IP+username pair locked for 15m after 5 failures/5m, a 2m IP-only backstop, progressive delay after 3 attempts; rejected attempts get `429` + `Retry-After` immediately — no handler sleeps; the 256-entry map fails closed when saturated).
+  - [x] Fixed-capacity circular ring buffers for event logs (default 500 lines, hard cap 512, 2 KiB per entry) and 24h telemetry history (1,440 slots).
+  - [x] Embedded dark-mode WebUI dashboard (~122 KB raw / ~33 KB gzipped across the five served files, measured) with 1Hz WebSocket telemetry, device CRUD, and live toast notifications.
   - [x] Systemd unit (`GOMEMLIMIT=24MiB` + `MemoryHigh=32M`/`MemoryMax=48M` cgroup chain — see §3 & Gate 0) and multi-arch auto-detecting installer (`scripts/install-systemd.sh`).
   - [x] Empirical stress-test verification on physical Raspberry Pi 2 hardware (`cmd/stress-tester`).
 
@@ -194,7 +194,7 @@ The project is organized into **4 incremental phases plus a Gate 0 hardening pas
 ### Protocol Roles & Connection Quality
 - **Quality is Client-Driven**: In RFB (RFC 6143), the viewer client dictates compression (`Tight`, `ZRLE`, etc.), color depth (`SetPixelFormat`), and JPEG quality (`SetEncodings`).
 - **Transparent Relay**: The relay does not decode or re-compress video frames, preventing high CPU load on 900MHz Cortex-A7 cores and keeping RAM independent of screen resolution (1080p/4K).
-- **Optional QoS**: Optional per-session bandwidth caps (`max_bandwidth_kbps` token bucket limiter) protect congested links.
+- **Optional QoS**: Optional per-session bandwidth caps (`max_session_kbps` token-bucket limiter) protect congested links; a non-zero cap forces the userspace pacing path for that stream.
 
 ### Operational Modes
 1. **Mode 1 (Port-Mapped Proxy)**:
@@ -366,12 +366,12 @@ To ensure the daemon runs 24/7 indefinitely without memory growth or SD card fai
 |---|---|---|
 | **Daemon Config** | `/etc/microvnc-relay/config.yaml` | Persistent; read-only at runtime (environment, bindings, security) |
 | **Target Mappings** | `/etc/microvnc-relay/targets.yaml` | Persistent; read on boot/`SIGHUP`, atomic write on target edit only |
-| **Admin Credentials** | `/etc/microvnc-relay/auth.json` | Persistent; written once on first-run setup (Gate 0: no default credentials; localhost/one-time-setup-token gate pending; the delete-to-reset flow currently re-opens setup and must be bound to a setup token) |
-| **Runtime PID File** | `/run/microvnc-relay.pid` | Ephemeral (`tmpfs`); used by `microvnc-relay --reload` |
-| **Login Rate Limiter** | Bounded In-Memory Map (max 256 IPs) | < 12 KB fixed RAM; auto-prunes expired lockouts; zero disk writes |
-| **Active Sessions** | In-Memory Go Map + `sync.Pool` | Ephemeral; 32 KB chunk buffers returned to pool on socket close |
+| **Admin Credentials** | `/etc/microvnc-relay/auth.json` | Persistent; written once on first-run setup (no default credentials; setup is token-gated). Delete the file and restart to re-open setup with a new token; a signed-in admin can change the password via the API/UI. |
+| **Runtime PID File** | `/run/microvnc-relay/microvnc-relay.pid` | Ephemeral (`tmpfs`); used by `microvnc-relay --reload` (fallbacks: `/run/microvnc-relay.pid`, config dir, `$XDG_RUNTIME_DIR`; `/tmp` only when not root) |
+| **Login Rate Limiter** | Bounded In-Memory Map (max 256 entries) | < 12 KB fixed RAM; auto-prunes expired lockouts; zero disk writes |
+| **Active Sessions** | In-Memory Go Map + kernel splice pipes / `sync.Pool` | Ephemeral; 16 KB splice pipes (kernel) or 32 KB pooled buffers returned on socket close |
 | **Telemetry History** | Fixed-size Ring Buffer (1,440 slots) | ~46 KB fixed RAM; 24h rolling window (`O(1)` overwrite) |
-| **Event Logs** | Fixed-size Ring Buffer (500 lines) | ~128 KB fixed RAM; zero disk writes unless explicitly enabled |
+| **Event Logs** | Fixed-size Ring Buffer (default 500, max 512 entries × 2 KiB) | ~1 MiB fixed RAM; zero disk writes unless explicitly enabled |
 | **Framebuffer Data** | Kernel Pipe Buffers (`splice`) | **0 bytes disk caching; transient streaming only** |
 
 ---
@@ -388,7 +388,7 @@ To ensure the daemon runs 24/7 indefinitely without memory growth or SD card fai
 2. **Hop 2 (Relay ↔ Target VNC Server / Downstream Relay)**:
    - Periodic non-intrusive TCP connection handshake (SYN ➔ SYN/ACK) executed every 15–30s via a bounded 4-worker semaphore.
    - Differentiates the Phase 2a multi-state taxonomy (`ok`, `refused`, `timeout`, `host_unreachable`, `net_unreachable`, `dns_error`, `local_error`, `unsupported`, `unknown`); timeouts classify via `net.Error.Timeout()`, and chained targets are diagnosed via `chain/status` — never by probing the data-plane port.
-   - The binary is non-root compatible and works inside rootless containers. The provided systemd unit currently runs as root; a dedicated service user is a Phase 4 packaging item.
+   - The binary is non-root compatible and works inside rootless containers. The shipped systemd unit is hardened and the installer migrates it to a dedicated `uvnc` service user (Stage 2, `CAP_NET_BIND_SERVICE` only) by default; `--keep-root` keeps the Stage 1 root unit.
 3. **Bandwidth Metering**:
    - The Linux fast path counts bytes from `splice(2)` return values (`spliceMetered`); the userspace fallback counts after pooled-buffer `Read`/`Write`. Counters are pushed to the WebUI every second over WebSocket. `MeteredConn` is a test/utility wrapper and is not used on the production fast path.
 
@@ -430,7 +430,9 @@ microvnc-relay/
 │   └── web/                      # REST API, auth, brute-force rate limiter, WebSocket hub
 ├── web/
 │   ├── embed.go                  # //go:embed dist
-│   └── dist/                     # Embedded SPA assets (index.html, app.js, style.css)
+│   ├── README.md                 # Zero-build frontend workflow + manual QA matrix
+│   ├── test/                     # node:test suites for the pure helpers
+│   └── dist/                     # Embedded SPA assets (index.html, app.js, util.js, api.js, style.css)
 ├── packaging/
 │   └── systemd/
 │       └── microvnc-relay.service
@@ -438,9 +440,18 @@ microvnc-relay/
 │   └── install-systemd.sh        # Auto-arch systemd installer (armhf, armv7, arm64, amd64)
 ├── blueprints/
 │   └── BLUEPRINT.md
+├── docs/
+│   ├── API.md                    # REST/WS reference (OpenAPI: openapi.yaml)
+│   ├── CONFIGURATION.md          # Every config key, default and range
+│   ├── QUICKSTART.md
+│   ├── TROUBLESHOOTING.md
+│   ├── UPGRADING.md
+│   └── adr/                      # Architecture decision records
 ├── .gitignore
 ├── LICENSE
 ├── README.md
+├── SECURITY.md
+├── CONTRIBUTING.md
 ├── config.example.yaml
 └── targets.example.yaml
 ```
@@ -451,11 +462,14 @@ microvnc-relay/
 
 All REST endpoints return JSON and are mounted under `/api/v1` (active when `features.webui_enabled: true`). **Exception (Phase 2a)**: chain endpoints (`/api/v1/chain/*`) are served by the minimal chain API listener — active when `features.chain_api_enabled: true`, including headless deployments (`webui_enabled: false`).
 
+> The authoritative reference for the shipped API is [`docs/API.md`](../docs/API.md) (machine-readable: [`docs/openapi.yaml`](../docs/openapi.yaml)). Rows marked Phase 2a/2c/3 are roadmap items and are **not implemented yet**.
+
 | Method | Endpoint | Auth | Description |
 |---|---|---|---|
 | `GET` | `/api/v1/auth/status` | Public | Check auth status, `setup_required` flag, and daemon version |
-| `POST` | `/api/v1/auth/setup` | Public | First-run administrator credential creation (`auth.json`; Gate 0: no default credentials, localhost/setup-token gate pending) |
-| `POST` | `/api/v1/login` | Public | Authenticate session (rate-limited: 5 attempts / 15m lockout; progressive-delay attempts rejected immediately with `429` — no handler sleeps) |
+| `POST` | `/api/v1/auth/setup` | Public | First-run administrator credential creation (`auth.json`; no default credentials, requires the one-time setup token printed to stderr/journal) |
+| `POST` | `/api/v1/login` | Public | Authenticate session (rate-limited: 5 failures/5 min → 15 min lockout for the IP+username pair, 2 min IP backstop; rejected attempts get `429` immediately — no handler sleeps) |
+| `POST` | `/api/v1/auth/password` | Session | Change the admin password (10–72 bytes; revokes the other sessions) |
 | `POST` | `/api/v1/logout` | Public | Revoke active session token |
 | `GET` | `/api/v1/chain/status` | Chain token | *(Phase 2a)* Adjacency report: own identity, `api_version`, `capabilities`, `status_ts`, cached per-device states + `downstream[]` — never triggers live probes |
 | `GET` | `/api/v1/chain/export` | Chain token | *(Phase 2a)* Minimal read-only device export (per-device `export: true` opt-in) — never reuses the session-authenticated `/devices` |
@@ -469,9 +483,11 @@ All REST endpoints return JSON and are mounted under `/api/v1` (active when `fea
 | `POST` | `/api/v1/chain/migrate-ip`| Session | *(Phase 2c)* Verified 7-step transaction: authenticate `relay_id` → preview → validate → atomic apply → verify; rewrites only immediate routing endpoints, never `origin_host` |
 | `GET` | `/api/v1/sessions` | Session | List active VNC client connections with RX/TX & RTT |
 | `DELETE` | `/api/v1/sessions/{id}` | Session | Force disconnect an active VNC session |
-| `GET` | `/api/v1/metrics` | Session | System snapshot (memory RSS, CPU %, cumulative bandwidth) |
+| `GET` | `/api/v1/metrics` | Session | System snapshot (memory RSS, CPU %, cumulative bandwidth, version/arch, WS/admission/splice gauges) |
+| `GET` | `/api/v1/metrics/history` | Session | 24 h bandwidth history (1,440 one-minute buckets) for the WebUI chart |
+| `GET` | `/api/v1/audit` | Session | Bounded audit ring (device mutations, disconnects, resets, login success/failure, setup, password change) |
 | `GET` | `/api/v1/logs` | Session | Fetch recent log lines from in-memory ring buffer |
-| `POST` | `/api/v1/system/reset-counters`| Session | Reset cumulative byte meters and 24h graph |
+| `POST` | `/api/v1/system/reset-counters`| Session | Reset counters: `?scope=all|traffic|logs` (default `all` = meters + 24 h history + logs) |
 | `WS` | `/api/v1/ws/telemetry` | Session | 1Hz streaming JSON telemetry to WebUI dashboard |
 | `WS` | `/ws/vnc/{id}` | Session | *(Phase 3)* Binary RFB-over-WebSocket bridge for in-browser noVNC |
 

@@ -801,6 +801,24 @@ body {
   }
 }
 
+/* Visibility helpers replacing inline style attributes (plan R-D05/F52) so
+   the CSP can use style-src 'self' without 'unsafe-inline'. The controller
+   reveals these elements by assigning the CSSOM display property, which
+   overrides the class. Declared after the component rules so it wins at
+   equal specificity. */
+.is-hidden {
+  display: none;
+}
+
+/* Setup modal helper text (replaces inline font-size). */
+.setup-hint {
+  font-size: 13px;
+}
+
+.setup-note {
+  font-size: 12px;
+}
+
 /* The hidden attribute must win over component display rules (SVG included). */
 [hidden] {
   display: none !important;

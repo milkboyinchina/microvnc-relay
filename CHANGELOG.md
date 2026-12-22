@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking: device IDs are now validated as URL-safe slugs.** Every device ID must match `^[a-z0-9][a-z0-9._-]{0,63}$`: it must start with a lowercase letter or digit, may contain only `a-z`, `0-9`, `.`, `_`, and `-`, and may be at most 64 characters. IDs that loaded before this release but contain uppercase letters (e.g. `Lab-PC`) or leading punctuation (e.g. `_backup`, `-dev`) now fail validation and the relay refuses to start. There is no automatic normalization or migration: before upgrading, manually rewrite existing IDs in `config.yaml` / `targets.yaml` to lowercase slugs (e.g. `Lab-PC` → `lab-pc`). Device IDs are used in `/api/v1/devices/{id}` routes, so they must stay URL-safe.
 - **Breaking: device names are now required.** Every device must carry a non-empty `name` in `config.yaml` / `targets.yaml`; names that are empty or whitespace-only now fail validation and the relay refuses to start, and `POST`/`PUT /api/v1/devices` without a name is rejected with `400` (`device %q has empty name`). Previously only the WebUI form's `required` attribute kept empty names out of the browser flow; the config validator, SIGHUP reload, and device API now enforce it server-side. There is no fallback to the device ID: before upgrading, give every device an explicit display name.
 
+> Full migration guide (new optional keys, password policy 10–72 bytes, `targets_file` window, systemd user): [`docs/UPGRADING.md`](docs/UPGRADING.md).
+
 ### Added
 
 - The device editor now exposes `vnc_server_type` as optional metadata, and the device table displays it when set (refactor-hardening C8, decision DEC5). It is informational only: proxying, pairing and validation ignore it.
@@ -99,7 +101,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The WebUI shows the cleartext-credentials warning when auth is enabled, the dashboard is non-loopback, and `secure_cookies` is off; password length checks count UTF-8 bytes like the server.
 - HSTS is sent as `max-age=63072000` only (no `includeSubDomains`), and API responses denied by the access-control middleware still carry `Cache-Control: no-store`.
 
+## [0.1.0-alpha] - 2026-10-16
+
 ### Added
+- Comprehensive architecture specification and blueprints in `blueprints/BLUEPRINT.md`.
+- Complete reference configuration template in `config.example.yaml` featuring:
+  - Granular feature toggles (`webui_enabled`, `topology_map_enabled`, `novnc_enabled`, `mode1_enabled`, `mode2_enabled`, `latency_probes_enabled`, `bandwidth_metering_enabled`).
+  - CIDR subnet allowlist access control.
+  - Connection timeouts (TCP keepalive, dial timeout, idle timeout) and QoS bandwidth capping.
+  - Ephemeral memory logging controls for flash wearout protection.
+- Apache License, Version 2.0.
+- Project `README.md` with capabilities overview, hardware target matrix, competitive comparison table (vs. RustDesk, TeamViewer, RDP), and security architecture.
+- Prominent Security Disclaimer and Limitation of Liability in `README.md`.
+- Build and ignore rules in `.gitignore` for Go, WebUI, and multi-architecture binary artifacts (`microvnc-relay*`, `uvnc-relay*`).
 - Milestone 1 scaffolding: Go module `github.com/milkboyinchina/microvnc-relay` with pure-Go dependencies (`gopkg.in/yaml.v3`, `golang.org/x/crypto`, `golang.org/x/sys`).
 - Configuration package (`internal/config`) with full YAML parsing, CIDR subnet access control, connection limits, and atomic save via temporary file replacement.
 - Comprehensive unit test suite in `internal/config/config_test.go` verifying access control, port conflict detection, and atomic persistence.
@@ -138,21 +152,3 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Empirically verified physical Raspberry Pi 2 hardware scaling across 2, 5, and 10 concurrent streams with RSS capped under 9.0 MB and zero file descriptor leaks.
   - Added `--check-config` CLI flag for dry-run configuration validation.
   - Added configurable `connection_limits.mode2_handshake_timeout_sec` (default 5s).
-
-
-
-
-
-## [0.1.0-alpha] - 2026-10-16
-
-### Added
-- Comprehensive architecture specification and blueprints in `blueprints/BLUEPRINT.md`.
-- Complete reference configuration template in `config.example.yaml` featuring:
-  - Granular feature toggles (`webui_enabled`, `topology_map_enabled`, `novnc_enabled`, `mode1_enabled`, `mode2_enabled`, `latency_probes_enabled`, `bandwidth_metering_enabled`).
-  - CIDR subnet allowlist access control.
-  - Connection timeouts (TCP keepalive, dial timeout, idle timeout) and QoS bandwidth capping.
-  - Ephemeral memory logging controls for flash wearout protection.
-- Apache License, Version 2.0.
-- Project `README.md` with capabilities overview, hardware target matrix, competitive comparison table (vs. RustDesk, TeamViewer, RDP), and security architecture.
-- Prominent Security Disclaimer and Limitation of Liability in `README.md`.
-- Build and ignore rules in `.gitignore` for Go, WebUI, and multi-architecture binary artifacts (`microvnc-relay*`, `uvnc-relay*`).

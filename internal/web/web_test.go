@@ -1011,6 +1011,59 @@ func TestRouteMethodMatrixRequiresAuth(t *testing.T) {
 	}
 }
 
+// TestUnauthenticatedAPIRequestsReturnJSON401 covers E7: every protected API
+// route answers an unauthenticated request with the JSON 401 envelope (never
+// 403/405), without leaking the Allow header, and is uncacheable.
+func TestUnauthenticatedAPIRequestsReturnJSON401(t *testing.T) {
+	server, _, _, _ := setupTestWebServer(t, true)
+	defer server.Stop(context.Background())
+	addr := "http://" + server.Addr()
+
+	cases := []struct{ method, path string }{
+		{http.MethodPost, "/api/v1/auth/password"},
+		{http.MethodGet, "/api/v1/audit"},
+		{http.MethodGet, "/api/v1/devices"},
+		{http.MethodPost, "/api/v1/devices"},
+		{http.MethodPut, "/api/v1/devices/lab-rpi"},
+		{http.MethodDelete, "/api/v1/devices/lab-rpi"},
+		{http.MethodPost, "/api/v1/devices/lab-rpi/test"},
+		{http.MethodGet, "/api/v1/sessions"},
+		{http.MethodDelete, "/api/v1/sessions/sess-1"},
+		{http.MethodGet, "/api/v1/metrics"},
+		{http.MethodGet, "/api/v1/metrics/history"},
+		{http.MethodGet, "/api/v1/logs"},
+		{http.MethodPost, "/api/v1/system/reset-counters"},
+		{http.MethodGet, "/api/v1/ws/telemetry"},
+	}
+	for _, tc := range cases {
+		req, err := http.NewRequest(tc.method, addr+tc.path, nil)
+		if err != nil {
+			t.Fatalf("%s %s: %v", tc.method, tc.path, err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", tc.method, tc.path, err)
+		}
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("%s %s: status %d, want 401", tc.method, tc.path, resp.StatusCode)
+		}
+		if allow := resp.Header.Get("Allow"); allow != "" {
+			t.Errorf("%s %s: Allow %q leaked on 401", tc.method, tc.path, allow)
+		}
+		if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+			t.Errorf("%s %s: Cache-Control %q, want no-store", tc.method, tc.path, got)
+		}
+		if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+			t.Errorf("%s %s: Content-Type %q, want JSON", tc.method, tc.path, ct)
+		}
+		var body map[string]string
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || body["error"] != "unauthorized" {
+			t.Errorf("%s %s: body %v (decode err %v), want {\"error\":\"unauthorized\"}", tc.method, tc.path, body, err)
+		}
+		_ = resp.Body.Close()
+	}
+}
+
 // TestDeviceVNCServerTypeRejected covers R-C02 at the API boundary: an
 // overlong or control-character vnc_server_type is rejected with 400 and is
 // never persisted.
@@ -1638,20 +1691,63 @@ func TestNewServerWiresSessionIdleTimeout(t *testing.T) {
 	}
 }
 
+// TestHeadlessModeDoesNotListen covers E7's headless case: with
+// features.webui_enabled=false (Headless Pure Relay), Start opens no listener,
+// Addr stays empty (so no HTTP route is reachable), and Stop is clean.
+func TestHeadlessModeDoesNotListen(t *testing.T) {
+	server, cfg, _, _ := setupTestWebServerWithConfig(t, false, func(cfg *config.Config) {
+		cfg.Features.WebUIEnabled = false
+	})
+	defer server.Stop(context.Background())
+
+	if cfg.Features.WebUIEnabled {
+		t.Fatal("test setup did not disable the WebUI")
+	}
+	if addr := server.Addr(); addr != "" {
+		t.Fatalf("headless mode must not listen, got address %q", addr)
+	}
+	server.mu.Lock()
+	listener := server.listener
+	started := server.started
+	server.mu.Unlock()
+	if listener != nil {
+		t.Fatalf("headless mode opened a listener: %v", listener.Addr())
+	}
+	if !started {
+		t.Fatal("Start must mark the server started even when the WebUI is disabled")
+	}
+	if err := server.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
+
 func TestSecurityHeaders(t *testing.T) {
 	server, _, _, _ := setupTestWebServer(t, false)
 	defer server.Stop(context.Background())
 	addr := "http://" + server.Addr()
 
+	// Pin the exact policy: changing it is a deliberate security decision.
+	// 'unsafe-inline' must never come back (R-D05 moved the last inline
+	// styles to classes in style.css).
+	const wantCSP = "default-src 'self'; script-src 'self'; style-src 'self'; " +
+		"img-src 'self' data:; connect-src 'self' ws: wss:; " +
+		"frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+	if contentSecurityPolicy != wantCSP {
+		t.Fatalf("contentSecurityPolicy = %q, want %q", contentSecurityPolicy, wantCSP)
+	}
+	if strings.Contains(contentSecurityPolicy, "unsafe-inline") {
+		t.Fatalf("CSP must not allow inline styles or scripts: %q", contentSecurityPolicy)
+	}
+
 	want := map[string]string{
-		"Content-Security-Policy":    contentSecurityPolicy,
+		"Content-Security-Policy":    wantCSP,
 		"X-Content-Type-Options":     "nosniff",
 		"X-Frame-Options":            "DENY",
 		"Referrer-Policy":            "no-referrer",
 		"Permissions-Policy":         "camera=(), microphone=(), geolocation=()",
 		"Cross-Origin-Opener-Policy": "same-origin",
 	}
-	for _, path := range []string{"/", "/app.js", "/api/v1/auth/status"} {
+	for _, path := range []string{"/", "/app.js", "/style.css", "/api/v1/auth/status"} {
 		resp, err := http.Get(addr + path)
 		if err != nil {
 			t.Fatalf("GET %s: %v", path, err)
@@ -1682,12 +1778,55 @@ func TestSecurityHeaders(t *testing.T) {
 	}
 }
 
+// TestCSPNoInlineStyleConcession covers F52/R-D05: the dashboard markup has no
+// inline style attributes, so the CSP can stay at style-src 'self'. Elements
+// that start hidden keep their ids and are hidden by the .is-hidden class,
+// which the controller overrides through the CSSOM.
+func TestCSPNoInlineStyleConcession(t *testing.T) {
+	read := func(name string) string {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join("../../web/dist", name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		return string(data)
+	}
+	html := read("index.html")
+	css := read("style.css")
+
+	if n := strings.Count(html, `style="`) + strings.Count(html, "style='"); n != 0 {
+		t.Errorf("index.html still has %d inline style attributes", n)
+	}
+	for _, class := range []string{".is-hidden", ".setup-hint", ".setup-note"} {
+		if !strings.Contains(css, class) {
+			t.Errorf("style.css is missing %s", class)
+		}
+	}
+	// Every element that used to carry an inline display/font-size style must
+	// still exist: the styling moved, the markup did not.
+	for _, id := range []string{
+		"btn-signin", "btn-account", "btn-logout", "auth-disabled-banner",
+		"device-modal", "device-form-error", "login-modal", "login-error",
+		"setup-modal", "setup-error", "password-modal", "password-error",
+	} {
+		if !strings.Contains(html, `id="`+id+`"`) {
+			t.Errorf("index.html lost element id=%q", id)
+		}
+	}
+	// The modal manager must not rely on the inline display property being
+	// pre-set: it would treat every class-hidden modal as open (R-D05).
+	app := read("app.js")
+	if !strings.Contains(app, "getComputedStyle(el).display") {
+		t.Error("app.js isModalOpen must use the computed display, not el.style.display")
+	}
+}
+
 // TestAccessControlMiddleware covers B1: allowed and denied source addresses,
 // IPv4-mapped IPv6 normalization, and the JSON-vs-text denial bodies.
 func TestAccessControlMiddleware(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.AccessControl.Enabled = true
-	cfg.AccessControl.AllowedSubnets = []string{"127.0.0.1/32", "::1/128"}
+	cfg.AccessControl.AllowedSubnets = []string{"127.0.0.1/32", "::1/128", "10.0.0.0/8"}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
@@ -1705,8 +1844,10 @@ func TestAccessControlMiddleware(t *testing.T) {
 		{"loopback v4", "127.0.0.1:4444", "/", http.StatusOK},
 		{"loopback v6", "[::1]:4444", "/", http.StatusOK},
 		{"v4-mapped v6", "[::ffff:127.0.0.1]:4444", "/", http.StatusOK},
+		{"allowed subnet", "10.1.2.3:4444", "/api/v1/devices", http.StatusOK},
 		{"denied asset", "192.168.1.10:4444", "/", http.StatusForbidden},
 		{"denied api", "192.168.1.10:4444", "/api/v1/devices", http.StatusForbidden},
+		{"denied v6", "[2001:db8::1]:4444", "/", http.StatusForbidden},
 	}
 	for _, tc := range cases {
 		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
@@ -1737,6 +1878,20 @@ func TestAccessControlMiddleware(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("fail-closed ACL: status %d, want 403", rec.Code)
+	}
+
+	// Disabled ACL allows every peer.
+	disabled := config.DefaultConfig()
+	disabled.AccessControl.Enabled = false
+	h = accessControl(disabled, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/devices", nil)
+	req.RemoteAddr = "192.168.1.10:4444"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("disabled ACL: status %d, want 200", rec.Code)
 	}
 }
 
@@ -1784,7 +1939,7 @@ func TestAccessControlOnWebUIMux(t *testing.T) {
 		})
 		defer server.Stop(context.Background())
 
-		for _, path := range []string{"/", "/app.js", "/api/v1/auth/status", "/api/v1/login", "/api/v1/ws/telemetry"} {
+		for _, path := range []string{"/", "/app.js", "/style.css", "/api/v1/auth/status", "/api/v1/login", "/api/v1/devices", "/api/v1/ws/telemetry"} {
 			resp, err := http.Get("http://" + server.Addr() + path)
 			if err != nil {
 				t.Fatalf("GET %s: %v", path, err)
@@ -1792,6 +1947,11 @@ func TestAccessControlOnWebUIMux(t *testing.T) {
 			_ = resp.Body.Close()
 			if resp.StatusCode != http.StatusForbidden {
 				t.Errorf("%s: status %d, want 403 (ACL must cover the whole mux)", path, resp.StatusCode)
+			}
+			// securityHeaders is the outermost middleware: even a denial
+			// carries the hardening headers (B2).
+			if got := resp.Header.Get("Content-Security-Policy"); got != contentSecurityPolicy {
+				t.Errorf("%s: CSP = %q on ACL denial, want %q", path, got, contentSecurityPolicy)
 			}
 			// R-B06: ACL denials on the API must still be uncacheable.
 			if strings.HasPrefix(path, "/api/") {
@@ -1869,6 +2029,17 @@ func TestLoginRejectsCrossOrigin(t *testing.T) {
 	defer respCurl.Body.Close()
 	if respCurl.StatusCode != http.StatusOK {
 		t.Fatalf("curl-like login: status %d, want 200", respCurl.StatusCode)
+	}
+	// The session cookie is the CSRF backstop: HttpOnly + SameSite=Strict.
+	cookie := sessionCookieFor(t, respCurl.Cookies())
+	if cookie == nil {
+		t.Fatal("login returned no session cookie")
+	}
+	if cookie.SameSite != http.SameSiteStrictMode {
+		t.Errorf("session cookie SameSite = %v, want Strict", cookie.SameSite)
+	}
+	if !cookie.HttpOnly {
+		t.Error("session cookie must be HttpOnly")
 	}
 }
 

@@ -26,7 +26,7 @@ tested with `node:test` in dev/CI only (DEC8).
 
 - Builds are reproducible with the Go toolchain alone; no asset pipeline.
 - No minification or type checking; the manual QA matrix covers layout.
-- The strict CSP (`script-src 'self'`) works with external module files; inline
-  styles still require `style-src 'unsafe-inline'` until they move to classes
-  (`internal/web/server.go:140-147`, finding F52).
+- The strict CSP (`script-src 'self'`, `style-src 'self'`) works with
+  external module files and class-based styling; there are no inline scripts
+  or style attributes (`internal/web/server.go:139-149`, findings F52/R-D05).
 - Cache busting is manual (query strings or renamed files).

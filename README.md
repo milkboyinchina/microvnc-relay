@@ -12,6 +12,23 @@ An ultra-lightweight TCP relay, UltraVNC repeater, and visual management hub wit
 
 ---
 
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [docs/QUICKSTART.md](docs/QUICKSTART.md) | Build, first run, WebUI, systemd install |
+| [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Every config key with type, default, meaning and reload behavior |
+| [docs/API.md](docs/API.md) · [docs/openapi.yaml](docs/openapi.yaml) | REST/WebSocket reference and OpenAPI 3.1 spec |
+| [docs/UPGRADING.md](docs/UPGRADING.md) | Migrating a pre-Phase-B config (new keys, password policy, `targets_file`) |
+| [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Bind/auth/port/cross-compile/RSS failures and FAQ |
+| [SECURITY.md](SECURITY.md) | Threat model and vulnerability disclosure |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Build, test and PR workflow |
+| [blueprints/BLUEPRINT.md](blueprints/BLUEPRINT.md) | Architecture specification and roadmap |
+| [docs/adr/](docs/adr/) | Architecture decision records |
+| [CHANGELOG.md](CHANGELOG.md) | Release history |
+
+---
+
 ## Why I Built This & Why VNC in 2026?
 
 People often ask: *"Why build a VNC relay in 2026 when modern remote desktop tools like RDP and RustDesk exist?"*
@@ -31,7 +48,7 @@ The short answer comes down to **real-world production reliability on edge devic
 
 | Protocol | Strengths (Pros) | Operational Gotchas (Cons) | Best Fit |
 |---|---|---|---|
-| **VNC (RFB)**<br>*(via μVNC Relay)* | • **Rock-solid UAC support**: Captures Windows elevation & lock screens without blacking out.<br>• **Instant reconnect**: Directly mirrors physical console; zero "ghost" session bugs.<br>• **Out-of-band reliability**: Works agentless through crashes & bootloaders.<br>• **Ultra-lean**: Runs in < 10MB RAM with zero CPU-intensive video encoding. | • Higher bandwidth on heavy motion (dirty pixel rectangles vs video encoding).<br>• No native audio redirection. | **Unattended server administration, IoT/edge devices, home labs, rescue console** |
+| **VNC (RFB)**<br>*(via μVNC Relay)* | • **Rock-solid UAC support**: Captures Windows elevation & lock screens without blacking out.<br>• **Instant reconnect**: Directly mirrors physical console; zero "ghost" session bugs.<br>• **Out-of-band reliability**: Works agentless through crashes & bootloaders.<br>• **Ultra-lean**: ~9 MB RSS measured on a Pi 2 (budget < 35 MB at rated load) with zero CPU-intensive video encoding. | • Higher bandwidth on heavy motion (dirty pixel rectangles vs video encoding).<br>• No native audio redirection. | **Unattended server administration, IoT/edge devices, home labs, rescue console** |
 | **RDP** | • Very low bandwidth.<br>• Native audio & drive redirection.<br>• Smooth desktop rendering. | • **Licensing & setup**: Blocked on Windows Home.<br>• **Kicks out local screen**: Locks physical console.<br>• Buggy disconnects (orphaned ghost sessions). | **Corporate office workstations, terminal servers** |
 | **RustDesk / AnyDesk** | • Smooth high-FPS video streaming (H.264/VP9).<br>• Built-in P2P rendezvous NAT traversal. | • **UAC blackouts**: Admin prompts freeze video unless running as elevated service.<br>• High CPU load on low-power SBCs (software video encoding).<br>• Fragile WebRTC renegotiation on flaky links. | **Ad-hoc helpdesk support, media/video streaming** |
 
@@ -60,7 +77,7 @@ Raw VNC has great reliability, but historically suffered from three fatal flaws:
 - **Two-Hop Latency Engine**:
   - *Hop 1 (Client ↔ Relay)*: Microsecond RTT read directly from Linux kernel `TCP_INFO`.
   - *Hop 2 (Relay ↔ Target)*: Non-intrusive active TCP SYN handshake probes (~1.8ms).
-- **Embedded WebUI**: Self-contained dark-mode management dashboard (~11 KB gzipped / ~47 KB raw vanilla JS/CSS) with live 1Hz WebSocket telemetry. The noVNC viewer and topology map are reserved for Phase 3; their flags default to `false` until implemented.
+- **Embedded WebUI**: Self-contained dark-mode management dashboard (~33 KB gzipped / ~122 KB raw across the five served files, measured) with live 1Hz WebSocket telemetry. The noVNC viewer and topology map are reserved for Phase 3; their flags default to `false` until implemented.
 
 ---
 
@@ -87,7 +104,7 @@ These measurements were captured directly on physical hardware (Raspberry Pi 2 M
 | **Active Load RSS (2 Streams)** | **8.80 MB** (8,800 kB) | < 35.0 MB | **PASS** (< 26% of budget) |
 | **Active Load RSS (5 Streams)** | **8.88 MB** (8,880 kB) | < 35.0 MB | **PASS** (< 26% of budget) |
 | **Active Load RSS (10 Streams)** | **8.97 MB** (8,976 kB) | < 35.0 MB | **PASS** (+316 kB delta over 10 streams) |
-| **Dynamic Heap/Stack (`RssAnon`)** | **2.61 MB** (2,680 kB) | Bounded via `GOMEMLIMIT` | Zero uncontrolled growth |
+| **Dynamic Heap/Stack (`RssAnon`)** | **2.61 MB** (2,680 kB) | Bounded via `GOMEMLIMIT=24MiB` + `GOGC=50` | Zero uncontrolled growth |
 | **Clean Binary Code (`RssFile`)** | **6.15 MB** (6,296 kB) | Clean file-backed pages | Pure Go static executable |
 | **Host System Free RAM** | **849 MB – 850 MB** free | > 500 MB safe margin | **PASS** (Zero OOM pressure) |
 | **Teardown & FD Reclamation** | Returned to **11 FDs** post-test | Zero socket leak | **PASS** (Zero zombie sessions) |
@@ -98,7 +115,7 @@ These measurements were captured directly on physical hardware (Raspberry Pi 2 M
 
 Unlike gateways like Apache Guacamole that decode video frames into an uncompressed internal bitmap ($1920 \times 1080 \times 4\text{ bytes} \approx 8.3\text{ MB}$ per screen in memory):
 - **Zero Framebuffer Caching**: `microvnc-relay` is a transparent byte-stream pipe. It never decodes RFB dirty rectangles or holds full screen frames in memory.
-- **Fixed Bounded Chunking**: All streaming transfers pass through a reusable `sync.Pool` of **32 KB buffers** (or kernel `splice(2)` in unmetered mode). Each active connection holds at most ~64 KB of transient TCP data in flight regardless of whether the remote desktop resolution is $640 \times 480$, $1080\text{p}$, or $4\text{K}$.
+- **Fixed Bounded Chunking**: Streaming uses the Linux kernel `splice(2)` fast path with per-direction 16 KB pipes when available (metered bytes come from splice return values); the reusable `sync.Pool` of **32 KB buffers** is the userspace fallback and the QoS pacing path (`max_session_kbps`). Each active connection holds at most ~64 KB of transient TCP data in flight regardless of whether the remote desktop resolution is $640 \times 480$, $1080\text{p}$, or $4\text{K}$.
 - **What Scales with Resolution**: Screen resolution and graphical motion scale **network bandwidth** (e.g., 2–15 Mbps per active 1080p stream) and **CPU packet handling** (~10%–25% CPU on a 900MHz Cortex-A7 under heavy redraws), while process RAM remains bounded **under 12 MB**.
 
 ---
@@ -114,17 +131,18 @@ server:
   vnc_bind: "100.64.0.1"       # Listeners accessible only via WireGuard mesh
   mode2_reverse_port: 5500     # Reverse VNC target machines connect here
   mode2_viewer_port: 5901      # Viewers connect here specifying matching ID
-  targets_file: "targets.yaml" # Dedicated target list (auto-detected alongside config.yaml)
+  targets_file: "targets.yaml" # Dedicated target list (top-level targets_file is deprecated)
 
 security:
   auth_enabled: true           # First run requires the one-time token from journal/docker logs
   session_timeout_minutes: 1440
+  session_idle_timeout_minutes: 0  # optional sliding idle expiry (0 = off)
 
 access_control:
   enabled: true
   allowed_subnets:
     - "100.64.0.0/10"          # NetBird overlay subnet only
-    - "127.0.0.1/32"
+    - "127.0.0.1/32"           # also applied to the WebUI, REST API and WebSocket
 ```
 
 ### First-Run Setup (Token-Only)
@@ -137,9 +155,9 @@ sudo journalctl -u microvnc-relay -n 50 | grep -i "setup token"
 docker logs <container> 2>&1 | grep -i "setup token"
 ```
 
-Paste that token into the WebUI setup form along with the new administrator username and password. The token is held in memory only, is never served over HTTP, and is invalidated as soon as setup completes.
+Paste that token into the WebUI setup form along with the new administrator username and password (10–72 bytes). The token is held in memory only, is never served over HTTP, and is invalidated as soon as setup completes.
 
-Password reset is explicit:
+Change the password while signed in via **Account → Change password**. If you are locked out, the reset is explicit:
 
 ```bash
 sudo systemctl stop microvnc-relay

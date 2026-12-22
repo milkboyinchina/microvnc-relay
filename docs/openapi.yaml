@@ -1,0 +1,1169 @@
+openapi: 3.1.0
+info:
+  title: μVNC Relay HTTP API (microvnc-relay)
+  summary: Management REST API and telemetry WebSocket of the embedded WebUI.
+  description: |
+    Reference for the `/api/v1` surface implemented in `internal/web`.
+    The human-readable reference is `docs/API.md`.
+
+    Cross-cutting behavior:
+
+    - Every `/api` response carries `Cache-Control: no-store`.
+    - `access_control` may reject any request with 403 before authentication.
+    - State-changing requests (`POST`/`PUT`/`DELETE`/`PATCH`) are rejected with
+      403 when a present `Origin`/`Referer` does not match the request host.
+    - Unsupported methods on a known path return a JSON 405 with an `Allow`
+      header; on protected paths an unauthenticated request gets 401 first.
+    - Unknown `/api/` paths return a JSON 404.
+
+    `info.version` is the API document revision (`0.1.0-alpha`), matching the
+    binary's default version (`cmd/microvnc-relay/main.go:24-25`; `-ldflags`
+    may override it). The `/api/v1` path prefix is the only API versioning
+    guarantee.
+  version: 0.1.0-alpha
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0
+servers:
+  - url: http://localhost:8080
+    description: Default WebUI bind (`server.web_bind`, default 0.0.0.0:8080)
+security:
+  - cookieAuth: []
+tags:
+  - name: auth
+    description: Login, logout, first-run setup and password change.
+  - name: devices
+    description: Device (VNC target) CRUD and probing.
+  - name: telemetry
+    description: Sessions, metrics, logs and the WebSocket stream.
+  - name: system
+    description: Counter reset.
+paths:
+  /api/v1/auth/status:
+    get:
+      tags: [auth]
+      summary: Report auth configuration and session state
+      operationId: authStatus
+      security: []
+      responses:
+        '200':
+          description: Always returned by the handler.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthStatus'
+        default:
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/auth/setup:
+    post:
+      tags: [auth]
+      summary: Complete first-run setup with the one-time token
+      operationId: authSetup
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetupRequest'
+      responses:
+        '200':
+          description: Credentials stored and a session cookie set.
+          headers:
+            Set-Cookie:
+              schema: {type: string}
+              description: Session cookie (`uvnc_session` or `__Host-uvnc_session`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ok'
+        '400':
+          description: Invalid JSON, weak/long/whitespace password, or empty username.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorWithCode'
+        '403':
+          description: Invalid/expired setup token, setup already completed, or auth.json broken.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Rate limited or bcrypt busy.
+          headers:
+            Retry-After:
+              schema: {type: integer}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RetryError'
+        '500':
+          description: Persistence or session creation failure.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        default:
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/login:
+    post:
+      tags: [auth]
+      summary: Exchange credentials for a session cookie
+      operationId: login
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Authenticated; session cookie set.
+          headers:
+            Set-Cookie:
+              schema: {type: string}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ok'
+        '400':
+          description: Invalid JSON payload.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Invalid credentials.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Lockout, progressive delay, or bcrypt busy.
+          headers:
+            Retry-After:
+              schema: {type: integer}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RetryError'
+        '500':
+          description: Authentication unavailable or session creation failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: auth.json is invalid.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        default:
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/logout:
+    post:
+      tags: [auth]
+      summary: Revoke the current session and clear cookies
+      operationId: logout
+      security: []
+      responses:
+        '200':
+          description: Always succeeds (idempotent, even without a session).
+          headers:
+            Set-Cookie:
+              schema: {type: string}
+              description: |
+                Clears both session cookie names (`uvnc_session` and
+                `__Host-uvnc_session`) with an expired value
+                (`internal/web/api_auth.go:214`, `ClearSessionCookie` in
+                `internal/web/auth.go:937-950`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ok'
+        default:
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/auth/password:
+    post:
+      tags: [auth]
+      summary: Change the administrator password
+      description: |
+        Requires an authenticated session. The current session remains valid;
+        every other session is revoked.
+      operationId: changePassword
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PasswordChangeRequest'
+      responses:
+        '200':
+          description: Password changed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PasswordChangeResponse'
+        '400':
+          description: Invalid JSON, password policy violation, wrong current password, or credentials not configured.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorWithCode'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          description: Rate limited or bcrypt busy.
+          headers:
+            Retry-After:
+              schema: {type: integer}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RetryError'
+        '500':
+          description: Failed to change the password.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/AuthFileBroken'
+        default:
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/audit:
+    get:
+      tags: [auth]
+      summary: Read the bounded security audit ring
+      operationId: getAudit
+      responses:
+        '200':
+          description: Chronological entries (oldest first, at most 256).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/SetupRequired'
+        '503':
+          $ref: '#/components/responses/AuthFileBroken'
+        default:
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/devices:
+    get:
+      tags: [devices]
+      summary: List devices with probe status and bind errors
+      operationId: listDevices
+      responses:
+        '200':
+          description: Current device list plus auxiliary maps.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeviceList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/SetupRequired'
+        '503':
+          $ref: '#/components/responses/AuthFileBroken'
+        default:
+          $ref: '#/components/responses/MethodNotAllowed'
+    post:
+      tags: [devices]
+      summary: Create a device
+      description: |
+        The device is validated, persisted, and activated on the live Mode 1
+        listeners. If activation fails the change is rolled back and 409 is
+        returned with the bind errors. The body is limited to 1 MiB.
+      operationId: createDevice
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeviceCreate'
+      responses:
+        '201':
+          description: Device created and activated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeviceMutationResponse'
+        '400':
+          description: Invalid JSON or validation failure.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/SetupRequired'
+        '409':
+          description: Duplicate ID, device limit reached, config conflict, or activation rollback.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Error'
+                  - $ref: '#/components/schemas/DeviceRollbackResponse'
+        '500':
+          description: Failed to persist the target configuration.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/AuthFileBroken'
+        default:
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/devices/{id}:
+    parameters:
+      - $ref: '#/components/parameters/DeviceID'
+    put:
+      tags: [devices]
+      summary: Replace a device
+      description: |
+        Full replacement: the body `id` may be omitted (defaults to the path)
+        but may not differ from the path. Omitted fields decode to their zero
+        values (`0`, `""`, `false`) - this is a replace, not a patch.
+        Activation failure rolls back and returns 409.
+      operationId: updateDevice
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeviceUpdate'
+      responses:
+        '200':
+          description: Device updated and activated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeviceMutationResponse'
+        '400':
+          description: Invalid device ID, invalid JSON, ID change attempt, or validation failure.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/SetupRequired'
+        '404':
+          description: Device not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Config conflict or activation rollback.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Error'
+                  - $ref: '#/components/schemas/DeviceRollbackResponse'
+        '500':
+          description: Persistence failure.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/AuthFileBroken'
+        default:
+          $ref: '#/components/responses/MethodNotAllowed'
+    delete:
+      tags: [devices]
+      summary: Delete a device
+      operationId: deleteDevice
+      responses:
+        '200':
+          description: Device deleted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ok'
+        '400':
+          description: Invalid device ID.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/SetupRequired'
+        '404':
+          description: Device not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Config conflict.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Persistence failure or activation rollback.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/AuthFileBroken'
+        default:
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/devices/{id}/test:
+    parameters:
+      - $ref: '#/components/parameters/DeviceID'
+    post:
+      tags: [devices]
+      summary: Probe one device immediately (Hop 2 TCP SYN)
+      operationId: testDevice
+      responses:
+        '200':
+          description: Latest probe result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProbeStatus'
+        '400':
+          description: Invalid device ID or latency pinger disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/SetupRequired'
+        '404':
+          description: Device not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Probe scheduler busy.
+          headers:
+            Retry-After:
+              schema: {type: integer}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RetryError'
+        '500':
+          description: Probe failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Probe scheduler shutting down, or auth.json broken.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        default:
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/sessions:
+    get:
+      tags: [telemetry]
+      summary: List active proxy sessions
+      operationId: listSessions
+      responses:
+        '200':
+          description: Active sessions (empty array when none).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/SetupRequired'
+        '503':
+          $ref: '#/components/responses/AuthFileBroken'
+        default:
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/sessions/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: {type: string}
+    delete:
+      tags: [telemetry]
+      summary: Disconnect one active session
+      operationId: disconnectSession
+      responses:
+        '200':
+          description: Session closed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ok'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/SetupRequired'
+        '404':
+          description: Session not found or already closed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/AuthFileBroken'
+        default:
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/metrics:
+    get:
+      tags: [telemetry]
+      summary: Process, traffic, WebSocket and admission metrics
+      operationId: getMetrics
+      responses:
+        '200':
+          description: Metrics snapshot (see docs/API.md §4 key reference).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Metrics'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/SetupRequired'
+        '503':
+          $ref: '#/components/responses/AuthFileBroken'
+        default:
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/metrics/history:
+    get:
+      tags: [telemetry]
+      summary: 24 h bandwidth history (1-minute buckets)
+      description: |
+        At most 1,440 buckets, oldest first. This data is deliberately absent
+        from the 1 Hz WebSocket payload.
+      operationId: getMetricsHistory
+      responses:
+        '200':
+          description: History ring snapshot.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MetricsHistory'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/SetupRequired'
+        '503':
+          $ref: '#/components/responses/AuthFileBroken'
+        default:
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/logs:
+    get:
+      tags: [telemetry]
+      summary: Read the in-memory log ring
+      operationId: getLogs
+      responses:
+        '200':
+          description: Log entries (top-level array, oldest first).
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/LogEntry'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/SetupRequired'
+        '503':
+          $ref: '#/components/responses/AuthFileBroken'
+        default:
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/system/reset-counters:
+    post:
+      tags: [system]
+      summary: Reset traffic and/or log counters
+      operationId: resetCounters
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          description: |
+            `all` (default) resets the traffic meter and the log ring;
+            `traffic` resets only the meter; `logs` clears only the log ring.
+          schema:
+            type: string
+            enum: [all, traffic, logs]
+            default: all
+      responses:
+        '200':
+          description: Applied.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResetCountersResponse'
+        '400':
+          description: Unknown scope; nothing was reset.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/SetupRequired'
+        '503':
+          $ref: '#/components/responses/AuthFileBroken'
+        default:
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/ws/telemetry:
+    get:
+      tags: [telemetry]
+      summary: 1 Hz telemetry WebSocket stream
+      description: |
+        RFC 6455 upgrade. Requires auth. The server pushes one JSON text frame
+        per broadcast interval with `{metrics, sessions, device_statuses,
+        bind_errors}`; the 24 h history is not included. The global client cap
+        is `connection_limits.max_ws_clients` (8 default, 64 hard ceiling) with
+        a 2-per-IP cap; the oldest client is evicted with close code 1013 when
+        full, and 1013 is also sent to a slow client whose 2-slot send queue is
+        full. Server pings every 30 s, read deadline 90 s, inbound frames must
+        be masked and <= 4 KiB at <= 20 frames/s (burst 40).
+      operationId: telemetryWebSocket
+      responses:
+        '101':
+          description: Switching protocols.
+          headers:
+            Upgrade:
+              schema: {type: string, const: websocket}
+            Connection:
+              schema: {type: string, const: Upgrade}
+            Sec-WebSocket-Accept:
+              schema: {type: string}
+        '400':
+          description: Missing/invalid Upgrade, Connection or Sec-WebSocket-Key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Cross-origin request rejected (or setup required).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '426':
+          description: Unsupported Sec-WebSocket-Version (must be 13).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Per-IP WebSocket cap reached.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: WebSocket hub disabled, or auth.json broken.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        default:
+          $ref: '#/components/responses/MethodNotAllowed'
+
+components:
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: uvnc_session
+      description: |
+        Session cookie set by `/api/v1/login` or `/api/v1/auth/setup`. When
+        `security.secure_cookies` is enabled the written cookie is
+        `__Host-uvnc_session`; the legacy `uvnc_session` name is still accepted
+        on reads during the transition.
+
+  parameters:
+    DeviceID:
+      name: id
+      in: path
+      required: true
+      description: URL-safe device slug.
+      schema:
+        type: string
+        pattern: '^[a-z0-9][a-z0-9._-]{0,63}$'
+
+  responses:
+    Unauthorized:
+      description: No or expired session while auth is enabled.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    SetupRequired:
+      description: First-run setup is incomplete.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    AuthFileBroken:
+      description: auth.json exists but is invalid; setup is hard-disabled.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/AuthBrokenError'
+    MethodNotAllowed:
+      description: |
+        Unsupported method for a known path. On protected paths an
+        unauthenticated request gets 401 instead (no Allow header leak).
+      headers:
+        Allow:
+          schema: {type: string}
+          description: Comma-separated supported methods in registration order.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+
+  schemas:
+    Ok:
+      type: object
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+          const: true
+
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+      additionalProperties: false
+
+    ErrorWithCode:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+        code:
+          type: string
+          enum: [invalid_password, invalid_current_password]
+      additionalProperties: false
+
+    AuthBrokenError:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          examples: [auth_file_broken]
+        remedy:
+          type: string
+          examples: [delete auth.json and restart]
+
+    RetryError:
+      type: object
+      required: [error, retry_after_seconds]
+      properties:
+        error:
+          type: string
+        retry_after_seconds:
+          type: integer
+          minimum: 1
+
+    AuthStatus:
+      type: object
+      required:
+        [auth_enabled, authenticated, setup_required, auth_broken,
+         secure_cookies, version, password_min_bytes, password_max_bytes]
+      properties:
+        auth_enabled: {type: boolean}
+        authenticated: {type: boolean}
+        setup_required: {type: boolean}
+        auth_broken: {type: boolean}
+        secure_cookies: {type: boolean}
+        version: {type: string}
+        password_min_bytes: {type: integer, const: 10}
+        password_max_bytes: {type: integer, const: 72}
+
+    SetupRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username: {type: string}
+        password:
+          type: string
+          description: 10–72 bytes, not all whitespace, different from the username.
+        setup_token:
+          type: string
+          description: One-time token; may instead be sent as the X-Setup-Token header.
+
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username: {type: string}
+        password: {type: string}
+
+    PasswordChangeRequest:
+      type: object
+      required: [current_password, new_password]
+      properties:
+        current_password: {type: string}
+        new_password:
+          type: string
+          description: 10–72 bytes, not all whitespace, different from the username.
+
+    PasswordChangeResponse:
+      type: object
+      required: [ok, revoked_sessions]
+      properties:
+        ok: {type: boolean, const: true}
+        revoked_sessions:
+          type: integer
+          minimum: 0
+
+    AuditEntry:
+      type: object
+      required: [timestamp, time, actor_ip, action, target, outcome]
+      properties:
+        timestamp:
+          type: integer
+          format: int64
+          description: Unix milliseconds.
+        time: {type: string}
+        actor_ip: {type: string, maxLength: 48}
+        action: {type: string, maxLength: 48}
+        target: {type: string, maxLength: 128}
+        outcome: {type: string, maxLength: 48}
+
+    AuditResponse:
+      type: object
+      required: [entries, capacity]
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditEntry'
+        capacity:
+          type: integer
+          const: 256
+
+    DeviceFields:
+      type: object
+      description: Fields shared by the device response and request schemas.
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          pattern: '^[a-z0-9][a-z0-9._-]{0,63}$'
+          description: URL-safe lowercase slug, at most 64 chars.
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Non-empty after trimming, at most 128 runes.
+        host:
+          type: string
+          maxLength: 255
+          description: Required unless the device is Mode 2 reverse-only (mode2_id > 0 and virtual_port == 0).
+        port:
+          type: integer
+          minimum: 0
+          maximum: 65535
+          description: |
+            0 or 1–65535. 1–65535 for normal devices; 0 is accepted only for a
+            Mode 2 reverse-only device (mode2_id > 0 and virtual_port == 0).
+            Negative or > 65535 values are rejected (valid range 0-65535).
+        virtual_port:
+          type: integer
+          minimum: 0
+          maximum: 65535
+          description: |
+            0 or 1–65535. 0 means no Mode 1 listener (any device); otherwise
+            unique and not colliding with the WebUI or Mode 2 ports. Negative
+            or > 65535 values are rejected.
+        mode2_id:
+          type: integer
+          minimum: 0
+          maximum: 999999
+          description: 0 disables Mode 2 pairing; positive values (six digits max) must be unique across devices.
+        vnc_server_type:
+          type: string
+          maxLength: 64
+          description: Optional metadata, no control characters.
+        enabled: {type: boolean}
+
+    Device:
+      description: Device object as returned by the API (every field is always serialized).
+      allOf:
+        - $ref: '#/components/schemas/DeviceFields'
+        - type: object
+          required: [id, name, host, port, virtual_port, mode2_id, vnc_server_type, enabled]
+
+    DeviceCreate:
+      description: |
+        Create request. `id` and `name` are required; `host` and `port` are
+        required unless the device is Mode 2 reverse-only (`mode2_id > 0` and
+        `virtual_port == 0`). Omitted optional fields decode to their zero
+        values (`0`, `""`, `false`).
+      allOf:
+        - $ref: '#/components/schemas/DeviceFields'
+        - type: object
+          required: [id, name]
+
+    DeviceUpdate:
+      description: |
+        Full replacement for the device at the path. `id` may be omitted (it
+        defaults to the path) but may not differ from it. Every omitted field
+        decodes to its zero value (`0`, `""`, `false`) - this is a replace, not
+        a patch - so `name` (and `host`/`port` unless Mode 2 reverse-only) must
+        be sent for the update to validate.
+      allOf:
+        - $ref: '#/components/schemas/DeviceFields'
+        - type: object
+          required: [name]
+
+    ProbeStatus:
+      type: object
+      required: [device_id, online, target_rtt_ms, last_checked]
+      properties:
+        device_id: {type: string}
+        online: {type: boolean}
+        target_rtt_ms: {type: number}
+        last_checked: {type: string, format: date-time}
+        last_error: {type: string}
+
+    DeviceList:
+      type: object
+      required: [devices]
+      properties:
+        devices:
+          type: array
+          items:
+            $ref: '#/components/schemas/Device'
+        statuses:
+          type: object
+          description: Device ID → probe status.
+          additionalProperties:
+            $ref: '#/components/schemas/ProbeStatus'
+        bind_errors:
+          type: object
+          description: Device ID → Mode 1 listener bind error.
+          additionalProperties:
+            type: string
+
+    DeviceMutationResponse:
+      type: object
+      required: [ok, device, bind_error, bind_errors]
+      properties:
+        ok: {type: boolean, const: true}
+        device:
+          $ref: '#/components/schemas/Device'
+        bind_error: {type: string}
+        bind_errors:
+          type: object
+          additionalProperties:
+            type: string
+
+    DeviceRollbackResponse:
+      type: object
+      required: [ok, error, device, bind_error, bind_errors]
+      properties:
+        ok: {type: boolean, const: false}
+        error: {type: string}
+        device:
+          $ref: '#/components/schemas/Device'
+        bind_error: {type: string}
+        bind_errors:
+          type: object
+          additionalProperties:
+            type: string
+
+    Session:
+      type: object
+      required:
+        [session_id, device_id, device_name, mode, client_ip, client_rtt_ms,
+         target_ip, target_rtt_ms, rx_bytes_total, tx_bytes_total,
+         rx_bytes_sec, tx_bytes_sec, duration_seconds]
+      properties:
+        session_id: {type: string}
+        device_id: {type: string}
+        device_name: {type: string}
+        mode: {type: string}
+        client_ip: {type: string}
+        client_rtt_ms: {type: number}
+        target_ip: {type: string}
+        target_rtt_ms: {type: number}
+        rx_bytes_total: {type: integer, format: uint64}
+        tx_bytes_total: {type: integer, format: uint64}
+        rx_bytes_sec: {type: integer, format: uint64}
+        tx_bytes_sec: {type: integer, format: uint64}
+        duration_seconds: {type: integer, format: int64}
+
+    SessionList:
+      type: object
+      required: [sessions]
+      properties:
+        sessions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Session'
+
+    Metrics:
+      type: object
+      description: |
+        Open-ended metrics map. Required keys are documented in docs/API.md §4;
+        component-specific objects are omitted when that component is not wired.
+      required:
+        [uptime_seconds, memory_rss_bytes, memory_rss_mb, heap_alloc_mb,
+         goroutines, total_rx_bytes_sec, total_tx_bytes_sec,
+         total_cumulative_rx, total_cumulative_tx, active_sessions_count,
+         version, go_version, os, arch, mode2_pending, heap_sys_mb,
+         splice_directions_total, splice_fallbacks_total]
+      properties:
+        uptime_seconds: {type: integer, format: int64}
+        memory_rss_bytes: {type: integer, format: uint64}
+        memory_rss_mb: {type: number}
+        heap_alloc_mb: {type: number}
+        goroutines: {type: integer}
+        total_rx_bytes_sec: {type: integer, format: uint64}
+        total_tx_bytes_sec: {type: integer, format: uint64}
+        total_cumulative_rx: {type: integer, format: uint64}
+        total_cumulative_tx: {type: integer, format: uint64}
+        active_sessions_count: {type: integer}
+        version: {type: string}
+        go_version: {type: string}
+        os: {type: string}
+        arch: {type: string}
+        mode2_pending:
+          type: object
+          required: [server, viewer]
+          properties:
+            server: {type: integer}
+            viewer: {type: integer}
+        heap_sys_mb: {type: number}
+        ws_clients: {type: integer}
+        ws_max_clients: {type: integer}
+        ws_evictions: {type: integer, format: uint64}
+        ws_origin_rejections: {type: integer, format: uint64}
+        ws_version_rejections: {type: integer, format: uint64}
+        ws_oversized_dropped: {type: integer, format: uint64}
+        ws_ip_rejections: {type: integer, format: uint64}
+        login_limiter:
+          type: object
+          properties:
+            tracked: {type: integer}
+            failures: {type: integer, format: uint64}
+            locked_rejections: {type: integer, format: uint64}
+            delay_rejections: {type: integer, format: uint64}
+            saturated_rejections: {type: integer, format: uint64}
+        http_connections:
+          type: object
+          properties:
+            limit: {type: integer}
+            active: {type: integer, format: int64}
+            accepted: {type: integer, format: uint64}
+            rejected: {type: integer, format: uint64}
+        audit_entries: {type: integer}
+        admission:
+          type: object
+          properties:
+            max_total_sessions: {type: integer}
+            max_sessions_per_device: {type: integer}
+            max_pending_handshakes: {type: integer}
+            max_ws_clients: {type: integer}
+            total_sessions: {type: integer}
+            per_device:
+              type: object
+              additionalProperties: {type: integer}
+            rejected_global: {type: integer, format: uint64}
+            rejected_per_device: {type: integer, format: uint64}
+            rejected_handshake: {type: integer, format: uint64}
+            rejected_ws: {type: integer, format: uint64}
+        splice_directions_total: {type: integer, format: uint64}
+        splice_fallbacks_total: {type: integer, format: uint64}
+      additionalProperties: true
+
+    HistoryBucket:
+      type: object
+      required: [timestamp, rx_bytes, tx_bytes]
+      properties:
+        timestamp:
+          type: integer
+          format: int64
+          description: Unix seconds (start of the minute bucket).
+        rx_bytes: {type: integer, format: uint64}
+        tx_bytes: {type: integer, format: uint64}
+
+    MetricsHistory:
+      type: object
+      required: [slot_seconds, slots, buckets]
+      properties:
+        slot_seconds: {type: integer, const: 60}
+        slots: {type: integer, const: 1440}
+        buckets:
+          type: array
+          maxItems: 1440
+          items:
+            $ref: '#/components/schemas/HistoryBucket'
+
+    LogEntry:
+      type: object
+      required: [timestamp, time, level, formatted]
+      properties:
+        timestamp:
+          type: integer
+          format: int64
+          description: Unix milliseconds.
+        time: {type: string}
+        level: {type: string}
+        formatted:
+          type: string
+          maxLength: 2048
+
+    ResetCountersResponse:
+      type: object
+      required: [ok, scope]
+      properties:
+        ok: {type: boolean, const: true}
+        scope:
+          type: string
+          enum: [all, traffic, logs]

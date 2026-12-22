@@ -134,12 +134,12 @@ func NewServer(
 	}, nil
 }
 
-// contentSecurityPolicy is the strict policy for the embedded dashboard. The
-// single 'unsafe-inline' style concession covers inline style attributes until
-// they move to classes (finding F52, plan D7).
+// contentSecurityPolicy is the strict policy for the embedded dashboard.
+// style-src is 'self' only: index.html carries no inline style attributes -
+// they are classes in style.css (finding F52, plan R-D05).
 const contentSecurityPolicy = "default-src 'self'; " +
 	"script-src 'self'; " +
-	"style-src 'self' 'unsafe-inline'; " +
+	"style-src 'self'; " +
 	"img-src 'self' data:; " +
 	"connect-src 'self' ws: wss:; " +
 	"frame-ancestors 'none'; " +

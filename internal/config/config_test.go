@@ -160,6 +160,182 @@ func TestValidationErrors(t *testing.T) {
 	})
 }
 
+// TestMode2IDBounds covers plan §4.4: mode2_id must be 0-999999 (0 = no
+// Mode 2 ID). The wire parser accepts any positive integer, so the bound is
+// enforced by Validate — and therefore by Load, ApplyReload, and the device
+// API, which all run through validateLocked.
+func TestMode2IDBounds(t *testing.T) {
+	tests := []struct {
+		name    string
+		mode2ID int
+		wantErr string // exact error text; "" = must validate
+	}{
+		{"zero means no mode2 id", 0, ""},
+		{"lower bound", 1, ""},
+		{"upper bound", maxMode2ID, ""},
+		{"negative rejected", -1, `device "dev1" has invalid mode2_id: -1 (valid range 0-999999)`},
+		{"above ceiling rejected", maxMode2ID + 1, `device "dev1" has invalid mode2_id: 1000000 (valid range 0-999999)`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.Devices = []DeviceConfig{
+				{ID: "dev1", Name: "Dev One", Host: "10.0.0.1", Port: 5900, Mode2ID: tc.mode2ID},
+			}
+			err := cfg.Validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Validate() = %v; want nil", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("Validate() = nil; want error %q", tc.wantErr)
+			}
+			if err.Error() != tc.wantErr {
+				t.Errorf("message changed: got %q, want %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestApplyReloadRejectsOutOfRangeMode2ID pins the bound on the reload path:
+// a candidate with mode2_id above the ceiling must be rejected and the
+// running state preserved (the bound lives in validateLocked, which
+// ApplyReload re-runs under the write lock).
+func TestApplyReloadRejectsOutOfRangeMode2ID(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Devices = []DeviceConfig{
+		{ID: "keep", Name: "Keep", Host: "10.0.0.1", Port: 5900, Mode2ID: 42},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("initial Validate: %v", err)
+	}
+
+	candidate := DefaultConfig()
+	candidate.Devices = []DeviceConfig{
+		{ID: "keep", Name: "Keep", Host: "10.0.0.1", Port: 5900, Mode2ID: maxMode2ID + 1},
+	}
+	if _, err := cfg.ApplyReload(candidate); err == nil {
+		t.Fatal("expected ApplyReload to reject mode2_id above the ceiling")
+	}
+	if devs := cfg.GetDevices(); len(devs) != 1 || devs[0].Mode2ID != 42 {
+		t.Fatalf("rejected reload mutated state: %+v", devs)
+	}
+}
+
+// TestPortVirtualPortBounds covers R-E05: port and virtual_port are 0 or
+// 1-65535 (docs/CONFIGURATION.md §9, docs/openapi.yaml). virtual_port 0 means
+// "no Mode 1 listener"; port 0 is accepted only for a Mode 2 reverse-only
+// device (mode2_id > 0 && virtual_port == 0). Negative values are rejected
+// everywhere. Load, ApplyReload, and the device API all run through
+// validateLocked, so this table pins every entry path at once.
+func TestPortVirtualPortBounds(t *testing.T) {
+	tests := []struct {
+		name    string
+		dev     DeviceConfig
+		wantErr string // exact error text; "" = must validate
+	}{
+		{
+			"normal device",
+			DeviceConfig{ID: "dev1", Name: "Dev One", Host: "10.0.0.1", Port: 5900, VirtualPort: 5910},
+			"",
+		},
+		{
+			"reverse-only with port 0 (documented exception)",
+			DeviceConfig{ID: "dev1", Name: "Dev One", Mode2ID: 1234, Port: 0},
+			"",
+		},
+		{
+			"reverse-only with a real port",
+			DeviceConfig{ID: "dev1", Name: "Dev One", Mode2ID: 1234, Port: 5900},
+			"",
+		},
+		{
+			"negative virtual_port rejected",
+			DeviceConfig{ID: "dev1", Name: "Dev One", Host: "10.0.0.1", Port: 5900, VirtualPort: -1},
+			`device "dev1" has invalid virtual_port: -1 (valid range 0-65535)`,
+		},
+		{
+			"negative virtual_port rejected even with mode2_id set",
+			DeviceConfig{ID: "dev1", Name: "Dev One", Mode2ID: 1234, Port: 0, VirtualPort: -5},
+			`device "dev1" has invalid virtual_port: -5 (valid range 0-65535)`,
+		},
+		{
+			"negative port rejected on reverse-only device",
+			DeviceConfig{ID: "dev1", Name: "Dev One", Mode2ID: 1234, Port: -1},
+			`device "dev1" has invalid target port: -1 (valid range 0-65535)`,
+		},
+		{
+			"port 0 rejected on normal device",
+			DeviceConfig{ID: "dev1", Name: "Dev One", Host: "10.0.0.1", Port: 0},
+			`device "dev1" has invalid target port: 0`,
+		},
+		{
+			"negative port rejected on normal device",
+			DeviceConfig{ID: "dev1", Name: "Dev One", Host: "10.0.0.1", Port: -1},
+			`device "dev1" has invalid target port: -1`,
+		},
+		{
+			"virtual_port above ceiling rejected",
+			DeviceConfig{ID: "dev1", Name: "Dev One", Host: "10.0.0.1", Port: 5900, VirtualPort: 65536},
+			`device "dev1" has invalid virtual_port: 65536`,
+		},
+		{
+			"port above ceiling rejected on reverse-only device",
+			DeviceConfig{ID: "dev1", Name: "Dev One", Mode2ID: 1234, Port: 65536},
+			`device "dev1" has invalid target port: 65536 (valid range 0-65535)`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.Devices = []DeviceConfig{tc.dev}
+			err := cfg.Validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Validate() = %v; want nil", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("Validate() = nil; want error %q", tc.wantErr)
+			}
+			if err.Error() != tc.wantErr {
+				t.Errorf("message changed: got %q, want %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestApplyReloadRejectsNegativePorts pins the R-E05 bounds on the reload
+// path: a candidate with negative virtual_port or negative reverse-only port
+// must be rejected and the running state preserved.
+func TestApplyReloadRejectsNegativePorts(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Devices = []DeviceConfig{
+		{ID: "keep", Name: "Keep", Host: "10.0.0.1", Port: 5900, VirtualPort: 5910},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("initial Validate: %v", err)
+	}
+
+	candidates := []DeviceConfig{
+		{ID: "keep", Name: "Keep", Host: "10.0.0.1", Port: 5900, VirtualPort: -1},
+		{ID: "keep", Name: "Keep", Mode2ID: 1234, Port: -1},
+	}
+	for i, cand := range candidates {
+		candidate := DefaultConfig()
+		candidate.Devices = []DeviceConfig{cand}
+		if _, err := cfg.ApplyReload(candidate); err == nil {
+			t.Fatalf("candidate %d: expected ApplyReload to reject %+v", i, cand)
+		}
+		if devs := cfg.GetDevices(); len(devs) != 1 || devs[0].VirtualPort != 5910 {
+			t.Fatalf("candidate %d: rejected reload mutated state: %+v", i, devs)
+		}
+	}
+}
+
 // TestConflictErrorMatchesThroughWrapping pins the F57 contract: handlers
 // classify with errors.Is, and Load wraps validation errors with %w
 // (config_load.go:91), so the sentinel must survive wrapping.

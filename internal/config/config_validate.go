@@ -10,6 +10,13 @@ import (
 	"unicode/utf8"
 )
 
+// maxMode2ID is the upper bound for a device's mode2_id (plan §4.4):
+// UltraVNC Mode II IDs are six digits, and 0 means "no Mode 2 ID". The wire
+// parser (proxy.parseMode2ID) accepts any positive integer, so the bound is
+// enforced here — on config load, SIGHUP reload, and every device API
+// transaction, which all run through validateLocked.
+const maxMode2ID = 999999
+
 // Validate ensures all configuration values are semantically correct and consistent.
 func (c *Config) Validate() error {
 	c.mu.Lock()
@@ -180,6 +187,14 @@ func (c *Config) validateLocked() error {
 			return fmt.Errorf("device %q has a name longer than %d characters", dev.ID, maxDeviceNameLen)
 		}
 
+		// R-E05: port and virtual_port are 0 or 1-65535 (docs/CONFIGURATION.md
+		// §9, docs/openapi.yaml). virtual_port 0 means "no Mode 1 listener";
+		// negative values are rejected everywhere, including on reverse-only
+		// devices, so the check runs before the reverse-only classification.
+		if dev.VirtualPort < 0 {
+			return fmt.Errorf("device %q has invalid virtual_port: %d (valid range 0-65535)", dev.ID, dev.VirtualPort)
+		}
+
 		isMode2ReverseOnly := dev.Mode2ID > 0 && dev.VirtualPort == 0
 		host := strings.TrimSpace(dev.Host)
 		if !isMode2ReverseOnly {
@@ -189,6 +204,10 @@ func (c *Config) validateLocked() error {
 			if dev.Port <= 0 || dev.Port > 65535 {
 				return fmt.Errorf("device %q has invalid target port: %d", dev.ID, dev.Port)
 			}
+		} else if dev.Port < 0 || dev.Port > 65535 {
+			// Reverse-only devices may omit the target (port 0), but a
+			// negative or oversized port is still invalid.
+			return fmt.Errorf("device %q has invalid target port: %d (valid range 0-65535)", dev.ID, dev.Port)
 		}
 		if host != "" {
 			if len(host) > maxDeviceHostLen {
@@ -229,6 +248,13 @@ func (c *Config) validateLocked() error {
 				return conflictf("port collision: virtual_port %d conflict between device %q and %q", dev.VirtualPort, existingID, dev.ID)
 			}
 			seenVirtualPorts[dev.VirtualPort] = dev.ID
+		}
+
+		// Plan §4.4: mode2_id is 0-999999 (0 = no Mode 2 ID). Negative or
+		// oversized values are rejected before the uniqueness check below;
+		// without this bound only duplicates were caught.
+		if dev.Mode2ID < 0 || dev.Mode2ID > maxMode2ID {
+			return fmt.Errorf("device %q has invalid mode2_id: %d (valid range 0-%d)", dev.ID, dev.Mode2ID, maxMode2ID)
 		}
 
 		if dev.Mode2ID > 0 {

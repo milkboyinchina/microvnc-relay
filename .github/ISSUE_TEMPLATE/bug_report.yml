@@ -1,0 +1,108 @@
+name: Bug report
+description: Report a defect in microvnc-relay (not a security vulnerability)
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug.
+
+        **Do not report security vulnerabilities here.** Follow
+        [SECURITY.md](https://github.com/milkboyinchina/microvnc-relay/blob/main/SECURITY.md)
+        instead.
+
+        Please remove passwords, session cookies, the first-run setup token and
+        any private addresses before pasting logs or config.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: One or two sentences describing the defect.
+      placeholder: "After adding a Mode 2 device, the listener never appears..."
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Exact steps, commands or clicks. Include the config keys involved.
+      placeholder: |
+        1. Start with config.yaml containing ...
+        2. POST /api/v1/devices with ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include error messages and status codes.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version / commit
+      description: Output of `microvnc-relay --version` or `git rev-parse --short HEAD`.
+      placeholder: "v0.1.0-alpha (816d357)"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      multiple: true
+      options:
+        - Raspberry Pi 1 / Zero (linux/arm, GOARM=6)
+        - Raspberry Pi 2 (linux/arm, GOARM=7)
+        - Other ARMv7 board
+        - ARM64 board
+        - Linux x86-64
+        - Windows x86-64
+        - Other (describe below)
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How are you running it?
+      options:
+        - systemd service (install-systemd.sh)
+        - Docker / Compose (deploy/dev)
+        - Built from source
+        - Downloaded binary
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs (redacted)
+      description: |
+        `journalctl -u microvnc-relay -n 100` or the WebUI log viewer. Remove
+        the setup token, passwords and session values.
+      render: text
+  - type: textarea
+    id: config
+    attributes:
+      label: Relevant configuration (redacted)
+      description: Only the config keys involved (`connection_limits`, `features`, device entry, ...).
+      render: yaml
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I removed secrets (passwords, setup token, cookies, private IPs) from this report.
+          required: true
+        - label: This is not a security vulnerability (those go through SECURITY.md).
+          required: true

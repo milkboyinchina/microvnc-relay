@@ -1,0 +1,65 @@
+name: Feature request
+description: Propose a capability or improvement for microvnc-relay
+title: "[feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before proposing a feature, note the project's contract: a single
+        static Go binary, zero disk caching, < 35 MB RSS at rated load,
+        zero-build vanilla frontend, and no new runtime dependencies
+        (see [README.md](https://github.com/milkboyinchina/microvnc-relay/blob/main/README.md)).
+        Proposals that respect it are much easier to accept.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do that the relay does not support today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior you would like, including config keys or API shapes if you have them in mind.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds you tried, or other designs you weighed.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - Proxy / forwarding (Mode 1)
+        - Mode 2 reverse pairing
+        - WebUI / frontend
+        - REST API / WebSocket
+        - Authentication / security
+        - Configuration
+        - Metrics / telemetry
+        - Packaging / systemd / Docker
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: Contract impact
+      description: |
+        Does it need new memory, a new dependency, disk writes, a new
+        architecture-specific syscall, or a config/API schema change? Say
+        "none" if not.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Hardware, topology, screenshots or references.

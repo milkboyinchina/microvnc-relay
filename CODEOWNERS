@@ -1,0 +1,41 @@
+# CODEOWNERS for microvnc-relay
+#
+# Syntax: <pattern> <owner> [<owner> ...]
+# Owners are GitHub users/teams. Later rules take precedence over earlier ones.
+# https://docs.github.com/repos/github/working-with-pull-requests/requesting-review
+
+# Default: repository maintainer reviews everything.
+*                                   @milkboyinchina
+
+# Management plane / WebUI (HTTP API, auth, WebSocket hub, embedded assets).
+/internal/web/                      @milkboyinchina
+/web/                               @milkboyinchina
+
+# Data plane (forwarding, splice, meter, Mode 1/Mode 2).
+/internal/proxy/                    @milkboyinchina
+
+# Configuration, limits and validation.
+/internal/config/                   @milkboyinchina
+
+# Observability.
+/internal/logger/                   @milkboyinchina
+/internal/telemetry/                @milkboyinchina
+
+# Entrypoint and packaging/deployment.
+/cmd/                               @milkboyinchina
+/packaging/                         @milkboyinchina
+/deploy/                            @milkboyinchina
+/scripts/                           @milkboyinchina
+
+# Build, CI and repository metadata.
+/.github/                           @milkboyinchina
+/go.mod                             @milkboyinchina
+/go.sum                             @milkboyinchina
+
+# Documentation and security policy.
+/docs/                              @milkboyinchina
+/README.md                          @milkboyinchina
+/CONTRIBUTING.md                    @milkboyinchina
+/CHANGELOG.md                       @milkboyinchina
+/SECURITY.md                        @milkboyinchina
+/LICENSE                            @milkboyinchina

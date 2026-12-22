@@ -25,6 +25,20 @@ import (
 var Version = "0.1.0-alpha"
 
 func main() {
+	os.Exit(run(os.Args[1:]))
+}
+
+// run parses CLI arguments and dispatches the requested action. It returns
+// the process exit code (E9: extracted from main so the CLI surface is
+// unit-testable without spawning a subprocess). Exit codes match the
+// pre-refactor os.Exit values:
+//
+//	0  --version, -h/--help, successful --reload, valid --check-config,
+//	   clean daemon shutdown
+//	1  config load failure, insecure-exposure refusal, logger failure,
+//	   startup port collision, --reload failure
+//	2  flag parse error (parity with flag.ExitOnError)
+func run(args []string) int {
 	var (
 		configPath  string
 		pidFile     string
@@ -33,28 +47,42 @@ func main() {
 		doReload    bool
 	)
 
-	flag.StringVar(&configPath, "config", "", "Path to YAML configuration file")
-	flag.StringVar(&configPath, "c", "", "Path to YAML configuration file (shorthand)")
-	flag.StringVar(&pidFile, "pid-file", "", "PID file path used by the daemon and --reload (default: runtime or config directory)")
-	flag.BoolVar(&showVersion, "version", false, "Print version and exit")
-	flag.BoolVar(&showVersion, "v", false, "Print version and exit (shorthand)")
-	flag.BoolVar(&checkConfig, "check-config", false, "Validate configuration file and exit (0 = valid, 1 = invalid)")
-	flag.BoolVar(&doReload, "reload", false, "Send reload signal (SIGHUP) to running daemon and exit")
-	flag.BoolVar(&doReload, "r", false, "Send reload signal (SIGHUP) to running daemon (shorthand)")
-	flag.Parse()
+	fs := flag.NewFlagSet("microvnc-relay", flag.ContinueOnError)
+	fs.StringVar(&configPath, "config", "", "Path to YAML configuration file")
+	fs.StringVar(&configPath, "c", "", "Path to YAML configuration file (shorthand)")
+	fs.StringVar(&pidFile, "pid-file", "", "PID file path used by the daemon and --reload (default: runtime or config directory)")
+	fs.BoolVar(&showVersion, "version", false, "Print version and exit")
+	fs.BoolVar(&showVersion, "v", false, "Print version and exit (shorthand)")
+	fs.BoolVar(&checkConfig, "check-config", false, "Validate configuration file and exit (0 = valid, 1 = invalid)")
+	fs.BoolVar(&doReload, "reload", false, "Send reload signal (SIGHUP) to running daemon and exit")
+	fs.BoolVar(&doReload, "r", false, "Send reload signal (SIGHUP) to running daemon (shorthand)")
+	if err := fs.Parse(args); err != nil {
+		// flag.ExitOnError (the previous behavior) prints the message and
+		// usage to stderr, then exits 0 for -h and 2 for any other error.
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
 
 	if showVersion {
 		fmt.Printf("μVNC Relay (microvnc-relay) version %s (dev_build=%v)\n", Version, IsDevBuild)
-		os.Exit(0)
+		return 0
 	}
 
 	if doReload {
 		// Resolve the same config path the daemon would use so --reload and
 		// the daemon agree on the config-directory PID fallback.
-		handleCLIReload(resolveConfigPath(configPath), pidFile)
-		os.Exit(0)
+		return handleCLIReload(resolveConfigPath(configPath), pidFile)
 	}
 
+	return runDaemon(configPath, pidFile, checkConfig)
+}
+
+// runDaemon is the long-running daemon path extracted from main (E9). It
+// returns the exit code main would have passed to os.Exit: 0 on clean
+// shutdown, 1 on any startup failure.
+func runDaemon(configPath, pidFile string, checkConfig bool) int {
 	printBanner()
 
 	// Locate config file
@@ -63,19 +91,19 @@ func main() {
 	cfg, err := config.Load(resolvedConfig)
 	if err != nil {
 		slog.Error("Failed to load configuration", "path", resolvedConfig, "error", err)
-		os.Exit(1)
+		return 1
 	}
 
 	if checkConfig {
 		fmt.Printf("Configuration %s is valid (%d device(s))\n", resolvedConfig, len(cfg.Devices))
-		os.Exit(0)
+		return 0
 	}
 
 	// Initialize dual logger (stderr + fixed O(1) in-memory ring buffer)
 	appLogger, err := logger.New(cfg.Logging, os.Stderr)
 	if err != nil {
 		slog.Error("Failed to initialize logger", "error", err)
-		os.Exit(1)
+		return 1
 	}
 	defer appLogger.Close()
 	appLogger.SetAsDefault()
@@ -86,7 +114,7 @@ func main() {
 	// before the PID file is written so a refusal never leaves one behind.
 	if err := checkWebUIExposure(cfg); err != nil {
 		slog.Error("Refusing to start with an insecure WebUI exposure", "error", err)
-		os.Exit(1)
+		return 1
 	}
 
 	pidPath := writePIDFile(resolvedConfig, pidFile)
@@ -140,7 +168,7 @@ func main() {
 			stopMeterTicker: func() { close(stopMeter) },
 		}))
 		cancel()
-		os.Exit(1)
+		return 1
 	}
 
 	// Start Two-Hop Latency Engine (Hop 2 TCP SYN pinger; Hop 1 TCP_INFO sampled in meter.SampleTick)
@@ -172,7 +200,7 @@ func main() {
 			stopMeterTicker: func() { close(stopMeter) },
 		}))
 		cancel()
-		os.Exit(1)
+		return 1
 	}
 	webServer.SetBindErrorsGetter(mode1Mgr.GetBindErrors)
 	webServer.SetAdmissionController(admission)
@@ -193,7 +221,7 @@ func main() {
 			stopMeterTicker: func() { close(stopMeter) },
 		}))
 		cancel()
-		os.Exit(1)
+		return 1
 	}
 
 	// Setup OS signal handling for clean teardown and SIGHUP config reload
@@ -202,34 +230,16 @@ func main() {
 
 	slog.Info("μVNC Relay initialized successfully. Waiting for shutdown signal...")
 
+	reloadOps := sighupReloadOps{
+		cfg:         cfg,
+		configPath:  resolvedConfig,
+		reloadMode1: mode1Mgr.Reload,
+		pinger:      pinger,
+	}
 	for {
 		sig := <-sigChan
 		if sig == syscall.SIGHUP {
-			slog.Info("Received SIGHUP, reloading configuration", "path", resolvedConfig, "targets_path", cfg.TargetsPath())
-			reloaded, err := config.Load(resolvedConfig)
-			if err != nil {
-				slog.Error("Failed to reload configuration on SIGHUP", "error", err)
-				continue
-			}
-
-			warnings, err := cfg.ApplyReload(reloaded)
-			for _, warning := range warnings {
-				slog.Warn("configuration change requires restart", "detail", warning)
-			}
-			if err != nil {
-				slog.Error("Rejected configuration reload", "error", err)
-				continue
-			}
-
-			if err := mode1Mgr.Reload(cfg.GetDevices()); err != nil {
-				slog.Warn("[PORT COLLISION] One or more Mode 1 listeners failed to bind during reload", "error", err)
-			}
-			pinger.SetInterval(cfg.Runtime().PingInterval)
-			pinger.TriggerSweep()
-			slog.Info("Configuration hot-reloaded successfully",
-				"devices", len(cfg.GetDevices()),
-				"access_control_enabled", cfg.AccessControl.Enabled,
-			)
+			handleSIGHUP(reloadOps)
 			continue
 		}
 		slog.Info("Received shutdown signal", "signal", sig.String())
@@ -250,6 +260,49 @@ func main() {
 		stopMeterTicker:    func() { close(stopMeter) },
 	}))
 	slog.Info("Shutting down μVNC Relay gracefully.")
+	return 0
+}
+
+// sighupReloadOps are the collaborators one SIGHUP reload cycle needs. They
+// are injected so the exact reload path can be unit-tested without a running
+// daemon (E9).
+type sighupReloadOps struct {
+	cfg         *config.Config
+	configPath  string
+	reloadMode1 func([]config.DeviceConfig) error
+	pinger      *telemetry.Pinger
+}
+
+// handleSIGHUP runs one SIGHUP reload cycle — the exact sequence the signal
+// loop performs: config.Load from the resolved path, cfg.ApplyReload, Mode 1
+// rebind, and pinger refresh. An unloadable or rejected candidate is logged
+// and the loop simply continues; the running state is untouched.
+func handleSIGHUP(ops sighupReloadOps) {
+	slog.Info("Received SIGHUP, reloading configuration", "path", ops.configPath, "targets_path", ops.cfg.TargetsPath())
+	reloaded, err := config.Load(ops.configPath)
+	if err != nil {
+		slog.Error("Failed to reload configuration on SIGHUP", "error", err)
+		return
+	}
+
+	warnings, err := ops.cfg.ApplyReload(reloaded)
+	for _, warning := range warnings {
+		slog.Warn("configuration change requires restart", "detail", warning)
+	}
+	if err != nil {
+		slog.Error("Rejected configuration reload", "error", err)
+		return
+	}
+
+	if err := ops.reloadMode1(ops.cfg.GetDevices()); err != nil {
+		slog.Warn("[PORT COLLISION] One or more Mode 1 listeners failed to bind during reload", "error", err)
+	}
+	ops.pinger.SetInterval(ops.cfg.Runtime().PingInterval)
+	ops.pinger.TriggerSweep()
+	slog.Info("Configuration hot-reloaded successfully",
+		"devices", len(ops.cfg.GetDevices()),
+		"access_control_enabled", ops.cfg.AccessControl.Enabled,
+	)
 }
 
 // shutdownStep is one ordered teardown action.
@@ -414,19 +467,23 @@ func logConfigurationSummary(cfg *config.Config) {
 	)
 }
 
-func handleCLIReload(configPath, pidFile string) {
+// handleCLIReload sends SIGHUP to a running daemon and returns the exit
+// code: 0 on success, 1 when no daemon is found or the signal cannot be
+// sent. Extracted from os.Exit calls so run() can be unit-tested (E9).
+func handleCLIReload(configPath, pidFile string) int {
 	pid, path, err := findRunningPID(configPath, pidFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: μVNC Relay daemon is not running (%v)\n", err)
-		os.Exit(1)
+		return 1
 	}
 
 	if err := sendReloadSignal(pid); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: failed to send reload signal to PID %d: %v\n", pid, err)
-		os.Exit(1)
+		return 1
 	}
 
 	fmt.Printf("✓ Reload signal (SIGHUP) sent to μVNC Relay (PID %d, %s). Reload is asynchronous: check the daemon log for the result.\n", pid, path)
+	return 0
 }
 
 // pidFileCandidates returns PID locations in priority order. An explicit

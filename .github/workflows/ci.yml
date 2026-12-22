@@ -74,6 +74,37 @@ jobs:
           CGO_ENABLED: "1"
         run: go test -race ./...
 
+  # Coverage reporting (plan E10): run the full suite with a cover profile,
+  # print the per-function/TOTAL summary, and keep the profile as a CI
+  # artifact. Plain shell + the repo's pinned action set only (DEC13: no new
+  # third-party deps); upload-artifact is GitHub's own action, SHA-pinned per
+  # repo convention (git ls-remote https://github.com/actions/upload-artifact
+  # refs/tags/v4.6.2 -> lightweight tag, commit SHA).
+  coverage:
+    name: coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Test with coverage
+        # The go test output doubles as the per-package summary
+        # ("coverage: X% of statements" per package).
+        run: go test -coverprofile=coverage.out ./...
+      - name: Coverage summary
+        # Per-function breakdown; the final line is the TOTAL.
+        run: go tool cover -func=coverage.out
+      - name: Upload coverage profile
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: coverage-out
+          path: coverage.out
+          if-no-files-found: error
+          retention-days: 14
+
   dev-build:
     name: dev-tagged build
     runs-on: ubuntu-latest
@@ -190,6 +221,16 @@ jobs:
             package: ./internal/config
           - target: FuzzParseMode2ID
             package: ./internal/proxy
+          # E8 targets (plan §E8): the Mode 2 ID wire reader and the three
+          # WebUI input parsers.
+          - target: FuzzReadMode2ID
+            package: ./internal/proxy
+          - target: FuzzWSFrame
+            package: ./internal/web
+          - target: FuzzDeviceJSON
+            package: ./internal/web
+          - target: FuzzAuthJSON
+            package: ./internal/web
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0

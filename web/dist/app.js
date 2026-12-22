@@ -241,7 +241,9 @@ function stopDashboardTimers() {
 const modalStack = [];
 
 function isModalOpen(el) {
-  return !!el && el.style.display !== 'none';
+  // Class-based hiding (R-D05) means the inline display property is empty
+  // until the modal is opened, so inspect the computed style instead.
+  return !!el && getComputedStyle(el).display !== 'none';
 }
 
 function modalDialog(el) {
