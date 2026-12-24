@@ -37,6 +37,13 @@ An ultra-lightweight TCP relay, UltraVNC repeater, and visual management hub wit
 Linux is the primary target. macOS and Windows build and run, but are secondary —
 see [platform limitations](docs/INSTALL.md#11-limitations-by-platform).
 
+![μVNC Relay dashboard: live 1 Hz telemetry, a 24 h bandwidth chart, and the registered VNC targets table](docs/images/dashboard.png)
+
+*The embedded WebUI served by the single static binary. More views:
+[first-run setup](docs/images/setup.png) · [login](docs/images/login.png) ·
+[add-target form](docs/images/device-form.png) · [target table](docs/images/device-table.png)
+— see [docs/images/README.md](docs/images/README.md).*
+
 **Build and run from source** (requires Go, version pinned in `go.mod`):
 
 ```bash
