@@ -1,0 +1,512 @@
+# Installation
+
+How to obtain, build and run μVNC Relay on Linux, macOS and Windows. For a
+ten-minute guided first run see [QUICKSTART.md](QUICKSTART.md); for every
+configuration key see [CONFIGURATION.md](CONFIGURATION.md); for failures see
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+
+Commands marked **(untested)** were not executed on the stated platform while
+this guide was written; they are standard platform commands or are derived
+from the repository's own scripts and unit file. Everything else in this file
+was run and verified on Linux (Go 1.26.12) on 2026-12-24.
+
+---
+
+## 1. Requirements
+
+| OS | Architecture | Minimum RAM | Status |
+|---|---|---|---|
+| Linux (Debian, Ubuntu, Raspberry Pi OS, Armbian) | armhf (ARMv6), armv7, arm64, amd64 | 256 MB (Pi 1/Zero class; process budget < 25–35 MB RSS) | **Primary production target.** Full feature set: zero-copy `splice(2)` fast path, Hop 1 `TCP_INFO` RTT, SIGHUP live reload, systemd unit + installer script. |
+| macOS | arm64, amd64 | Not measured (relay budget < 35 MB RSS at rated load) | Secondary. Builds and runs; SIGHUP reload works. No `splice(2)` fast path, no Hop 1 `TCP_INFO` RTT (§11). |
+| Windows | amd64 | Not measured (relay budget < 35 MB RSS at rated load) | Secondary. Builds and runs. No SIGHUP reload (restart instead), no `splice(2)` fast path, no Hop 1 `TCP_INFO` RTT (§11). |
+
+- **Go 1.26.12+** to build (`go.mod:3` pins `go 1.26.12`).
+- No C compiler: the binary is pure Go (`CGO_ENABLED=0`), a single static
+  executable with zero runtime dependencies.
+- For the systemd install: systemd on the target, root (or sudo).
+
+The Linux-first status is not cosmetic: the zero-copy fast path
+(`internal/proxy/proxy_linux.go`, with the non-Linux fallback in
+`internal/proxy/proxy_other.go`), the Hop 1 RTT probe
+(`internal/telemetry/tcpinfo_linux.go` vs `tcpinfo_other.go`) and SIGHUP
+reload (`cmd/microvnc-relay/signal_posix.go` vs `signal_windows.go`) are all
+platform-gated. See §11 for the full comparison.
+
+## 2. Download a release binary
+
+> **No tagged releases are published yet.** As of 2026-12-24 `git tag -l` is
+> empty and `gh release list` returns nothing, and no release workflow exists
+> in the repository yet. Until releases land, build from source (§3) or, once
+> the release workflow exists, download a CI-built artifact.
+
+<!-- RELEASE-ASSETS-TABLE: populated when the release workflow lands (task D-13) -->
+
+The asset naming convention the repository already uses is defined by the
+systemd installer, which picks a default binary name from `uname -m`
+(`scripts/install-systemd.sh:32-40`):
+
+| Architecture (`uname -m`) | Expected file name |
+|---|---|
+| `armv6l` | `./microvnc-relay-linux-armhf` |
+| `armv7l` (default) | `./microvnc-relay-linux-armv7` |
+| `aarch64` | `./microvnc-relay-linux-arm64` |
+| `x86_64` | `./microvnc-relay-linux-amd64` |
+
+Future release assets are expected to match this convention; the installer
+also falls back to a plain `./microvnc-relay` if the architecture-specific
+name is absent (`scripts/install-systemd.sh:60-68`).
+
+## 3. Build from source
+
+All builds below set `CGO_ENABLED=0` (static binary, no libc dependency) and
+stamp the version with `-ldflags "-s -w -X main.Version=$(git describe --tags
+--always)"`. Without the stamp the binary reports the default `0.1.0-alpha`
+(`cmd/microvnc-relay/main.go:25`).
+
+### Linux
+
+Native build:
+
+```bash
+CGO_ENABLED=0 go build -ldflags "-s -w -X main.Version=$(git describe --tags --always)" \
+  -o microvnc-relay ./cmd/microvnc-relay
+./microvnc-relay --version
+# μVNC Relay (microvnc-relay) version <stamp> (dev_build=false)
+```
+
+Cross-build matrix (the four Linux targets, named as the installer expects
+them; all four verified to compile on 2026-12-24):
+
+```bash
+CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=6 go build -ldflags "-s -w -X main.Version=$(git describe --tags --always)" -o microvnc-relay-linux-armhf ./cmd/microvnc-relay
+CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -ldflags "-s -w -X main.Version=$(git describe --tags --always)" -o microvnc-relay-linux-armv7 ./cmd/microvnc-relay
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64       go build -ldflags "-s -w -X main.Version=$(git describe --tags --always)" -o microvnc-relay-linux-arm64 ./cmd/microvnc-relay
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64       go build -ldflags "-s -w -X main.Version=$(git describe --tags --always)" -o microvnc-relay-linux-amd64 ./cmd/microvnc-relay
+```
+
+An ARMv7 binary (`GOARM=7`) crashes with `SIGILL` on ARMv6 hardware — match
+the architecture to the target (see
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md), "Wrong binary on the Pi" section).
+
+A dev build with the debug bridge (`go build -tags dev ...`) exists for
+development only; never ship it.
+
+### macOS
+
+Cross-compile from a Linux or Windows host (both verified to compile on
+2026-12-24; the `--version` output itself was only verified on Linux — the
+code path is the same `fmt.Printf`):
+
+```bash
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags "-s -w -X main.Version=$(git describe --tags --always)" -o microvnc-relay-darwin-arm64 ./cmd/microvnc-relay
+CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags "-s -w -X main.Version=$(git describe --tags --always)" -o microvnc-relay-darwin-amd64 ./cmd/microvnc-relay
+```
+
+On a Mac, run the plain native build from §Linux with `-o microvnc-relay`.
+
+### Windows
+
+Cross-compile from Linux (verified on 2026-12-24; produces a PE32+ console
+executable):
+
+```bash
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags "-s -w -X main.Version=$(git describe --tags --always)" -o microvnc-relay.exe ./cmd/microvnc-relay
+```
+
+Native builds on Windows **(untested)** — PowerShell:
+
+```powershell
+$env:CGO_ENABLED = "0"
+go build -ldflags "-s -w -X main.Version=$(git describe --tags --always)" -o microvnc-relay.exe ./cmd/microvnc-relay
+```
+
+cmd.exe **(untested)**:
+
+```bat
+set CGO_ENABLED=0
+for /f %%i in ('git describe --tags --always') do set VER=%%i
+go build -ldflags "-s -w -X main.Version=%VER%" -o microvnc-relay.exe ./cmd/microvnc-relay
+```
+
+## 4. Linux: systemd (Debian, Ubuntu, Raspberry Pi OS, Armbian)
+
+Two paths: the installer script, or the manual steps it performs. Both are
+**(untested)** on this guide's host — they require root on a systemd target
+and were derived by reading `scripts/install-systemd.sh` and
+`packaging/systemd/microvnc-relay.service`.
+
+### 4a. Installer script
+
+```bash
+# Build the binary matching your target first (armv7 example, §3), then:
+sudo bash scripts/install-systemd.sh ./microvnc-relay-linux-armv7
+
+# Explicit config/targets (defaults: ./config.example.yaml, ./targets.example.yaml):
+sudo bash scripts/install-systemd.sh ./microvnc-relay-linux-armv7 ./config.yaml ./targets.yaml
+
+# Keep the service running as root (skip the Stage 2 uvnc migration):
+sudo bash scripts/install-systemd.sh --keep-root ./microvnc-relay-linux-armv7
+```
+
+What the script does, in order (`scripts/install-systemd.sh:70-194`):
+
+1. Copies the binary to `/usr/local/bin/microvnc-relay` (mode 0755).
+2. Creates `/etc/microvnc-relay/`, copies `config.yaml` and `targets.yaml`
+   with mode **0600**, and preserves existing files if present.
+3. Creates `/run/microvnc-relay/` (mode 0750) for the PID file.
+4. Enables `net.ipv4.tcp_mtu_probing=1` via
+   `/etc/sysctl.d/99-microvnc-relay.conf` (existing settings preserved).
+5. Warns if the memory cgroup is unavailable — the unit's `MemoryHigh` /
+   `MemoryMax` would be inert.
+6. **Stage 2 (default):** creates the `uvnc` system user/group, chowns
+   `/etc/microvnc-relay` and `/run/microvnc-relay` to it, and writes the
+   drop-in `/etc/systemd/system/microvnc-relay.service.d/10-uvnc-stage2.conf`
+   (`User=uvnc`, `CAP_NET_BIND_SERVICE` only). `--keep-root` skips this and
+   removes any existing drop-in.
+7. Installs the unit to `/etc/systemd/system/microvnc-relay.service`, runs
+   `daemon-reload`, `enable`, and `try-restart`.
+
+Then start and watch it:
+
+```bash
+sudo systemctl start microvnc-relay
+sudo journalctl -u microvnc-relay -f
+```
+
+The shipped unit (`packaging/systemd/microvnc-relay.service:25-31`) sets
+`GOMEMLIMIT=24MiB`, `GOGC=50`, `MemoryHigh=32M`, `MemoryMax=48M`,
+`MemorySwapMax=0`, `LimitNOFILE=65536`, `LimitCORE=0`, `TasksMax=256`, plus
+Stage 1 sandboxing (`ProtectSystem=strict`, `PrivateTmp`, …) and
+`RuntimeDirectory=microvnc-relay`.
+
+### 4b. Manual install (what the script does, by hand)
+
+```bash
+# 1. Binary
+sudo install -m 0755 microvnc-relay-linux-armv7 /usr/local/bin/microvnc-relay
+
+# 2. Config directory
+sudo mkdir -p /etc/microvnc-relay
+
+# 3. Config + targets, owner-only (the daemon warns on looser modes)
+sudo cp config.yaml  /etc/microvnc-relay/config.yaml
+sudo cp targets.yaml /etc/microvnc-relay/targets.yaml
+sudo chmod 0600 /etc/microvnc-relay/config.yaml /etc/microvnc-relay/targets.yaml
+
+# 4. Unit file
+sudo install -m 0644 packaging/systemd/microvnc-relay.service \
+  /etc/systemd/system/microvnc-relay.service
+
+# 5. Enable and start
+sudo systemctl daemon-reload
+sudo systemctl enable --now microvnc-relay
+```
+
+The manual path skips the `uvnc` user, the Stage 2 drop-in and the MTU-probing
+sysctl; the service runs as root (Stage 1 hardening only). `/run/microvnc-relay`
+is created by the unit's `RuntimeDirectory=` directive on every start.
+
+### Reading the first-run setup token (systemd)
+
+```bash
+sudo journalctl -u microvnc-relay -n 50 | grep -i "setup token"
+```
+
+See §8 for what to do with it.
+
+## 5. Linux: without systemd
+
+Run the binary directly in the foreground:
+
+```bash
+./microvnc-relay -c /path/to/config.yaml
+```
+
+A minimal config that starts a WebUI-protected relay (verified to start on
+2026-12-24; devices then live in `targets.yaml` next to the config, or inline
+under `devices:`):
+
+```yaml
+features:
+  webui_enabled: true
+server:
+  web_bind: "127.0.0.1:8080"
+  vnc_bind: "0.0.0.0"
+security:
+  auth_enabled: true
+```
+
+If you omit `-c`, the config is auto-detected in this order
+(`cmd/microvnc-relay/main.go:408-425`): `/etc/microvnc-relay/config.yaml`,
+then `./config.yaml`, then `./config.example.yaml` (relative to the process's
+working directory).
+
+**OpenRC / runit:** the shipped unit file and installer script assume systemd;
+this repository provides no script for other init systems. Under OpenRC or
+runit, supervise the binary yourself (an OpenRC init script, or a runit service
+directory whose `run` script execs `microvnc-relay -c /etc/microvnc-relay/config.yaml`),
+and handle the PID file and SIGHUP reload (`microvnc-relay --reload`) manually
+if you want live reload.
+
+## 6. macOS
+
+1. **Obtain the binary**: cross-compile (§3) or build natively on the Mac.
+2. **Make it executable** **(untested)**:
+
+   ```bash
+   chmod +x ./microvnc-relay-darwin-arm64
+   ```
+
+3. **Gatekeeper**: a binary downloaded from the internet carries the
+   quarantine attribute and may be blocked. Remove it **(untested)**:
+
+   ```bash
+   xattr -d com.apple.quarantine ./microvnc-relay
+   ```
+
+4. **Run in the foreground**:
+
+   ```bash
+   ./microvnc-relay -c ./config.yaml
+   ```
+
+   `/etc/microvnc-relay/config.yaml` will not exist on macOS, so auto-detection
+   (§5) resolves to `./config.yaml` next to where you run the binary, falling
+   back to `./config.example.yaml`.
+
+5. **Live reload works on macOS.** `cmd/microvnc-relay/signal_posix.go` is
+   built with `//go:build !windows` and sends a real `syscall.Kill(pid,
+   syscall.SIGHUP)`, so `microvnc-relay --reload` and `kill -HUP <pid>` behave
+   as on Linux. (Code-verified; not run on macOS hardware.)
+
+6. **Run at login via launchd** **(untested example)** — save as
+   `~/Library/LaunchAgents/com.microvnc.relay.plist`:
+
+   ```xml
+   <?xml version="1.0" encoding="UTF-8"?>
+   <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+     "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+   <plist version="1.0">
+   <dict>
+     <key>Label</key>
+     <string>com.microvnc.relay</string>
+     <key>ProgramArguments</key>
+     <array>
+       <string>/usr/local/bin/microvnc-relay</string>
+       <string>-c</string>
+       <string>/usr/local/etc/microvnc-relay/config.yaml</string>
+     </array>
+     <key>RunAtLoad</key><true/>
+     <key>KeepAlive</key><true/>
+     <key>StandardOutPath</key><string>/tmp/microvnc-relay.log</string>
+     <key>StandardErrorPath</key><string>/tmp/microvnc-relay.log</string>
+   </dict>
+   </plist>
+   ```
+
+   Load it with `launchctl load ~/Library/LaunchAgents/com.microvnc.relay.plist`.
+   The first-run setup token goes to stderr, i.e. into the log file above.
+
+7. **Limitations on macOS** (see §11): no `splice(2)` zero-copy fast path —
+   all forwarding uses the userspace pooled-buffer path, bandwidth metering
+   still works (`internal/proxy/proxy_other.go`); Hop 1 `TCP_INFO` RTT reports
+   0 / unavailable (`internal/telemetry/tcpinfo_other.go`).
+
+## 7. Windows
+
+1. **Obtain `microvnc-relay.exe`**: cross-compile from Linux (§3) or build
+   natively.
+
+2. **Where `config.yaml` goes**: `/etc/microvnc-relay/config.yaml` does not
+   exist on Windows, so auto-detection resolves to `./config.yaml` — relative
+   to the process's **working directory**. Put `config.yaml` beside the exe
+   and run from that directory, or pass `-c` with an absolute path.
+
+3. **Run** **(untested)** — PowerShell:
+
+   ```powershell
+   .\microvnc-relay.exe -c .\config.yaml
+   ```
+
+   cmd.exe **(untested)**:
+
+   ```bat
+   microvnc-relay.exe -c config.yaml
+   ```
+
+4. **Firewall** **(untested example)** — allow inbound connections to the
+   relay's ports:
+
+   ```powershell
+   New-NetFirewallRule -DisplayName "microvnc-relay" -Direction Inbound -Program "C:\path\to\microvnc-relay.exe" -Action Allow
+   ```
+
+5. **Run at logon via Task Scheduler** **(untested example)**:
+
+   ```bat
+   schtasks /Create /TN "microvnc-relay" /TR "C:\path\to\microvnc-relay.exe -c C:\path\to\config.yaml" /SC ONLOGON
+   ```
+
+6. **Limitations on Windows** (see §11):
+   - **No live reload.** `--reload` fails with "live reload via SIGHUP signal
+     is not supported on Windows" (`cmd/microvnc-relay/signal_windows.go:7-9`).
+     Restart the process instead — wording consistent with
+     [TROUBLESHOOTING.md](TROUBLESHOOTING.md), "Windows build fails or
+     `--reload` does not work".
+   - The PID file is still written on Windows (`pidfile_windows.go` creates it
+     normally), but `sendReloadSignal` always errors and `isProcessAlive`
+     returns `false`, so `--reload` can never succeed there — the PID file is
+     only useful for your own process management.
+   - No `splice(2)` fast path (userspace pooled-buffer path; metering still
+     works — `internal/proxy/proxy_other.go`).
+   - Hop 1 `TCP_INFO` RTT reports 0 / unavailable
+     (`internal/telemetry/tcpinfo_other.go`).
+
+## 8. First run
+
+This section applies to every platform; the platform sections above point here.
+
+**Setup token.** On first start with `security.auth_enabled: true` the relay
+prints a one-time setup token to stderr/journal
+(`internal/web/auth.go:286`):
+
+```
+  FIRST-RUN SETUP REQUIRED
+  One-time setup token: <64 hex chars>
+```
+
+- systemd install: `sudo journalctl -u microvnc-relay -n 50 | grep -i "setup token"`.
+- Foreground run (macOS/Windows/no-systemd): read the terminal output.
+
+The token is never served over HTTP and is discarded once setup completes.
+
+**Create the admin account.** Open the WebUI at `http://<web_bind>/` (the
+example config binds `0.0.0.0:8080`), paste the token, and choose an
+administrator username and password. Password policy
+(`internal/web/auth.go:320-357`): **10–72 bytes**, not all whitespace, and
+different from the username. Credentials are stored as a bcrypt hash in
+`auth.json` (mode 0600) next to `config.yaml`.
+
+> **There are no default credentials.** If `auth.json` is lost, setup re-opens
+> with a new token; see the reset procedure in
+> [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+
+**Exposure rule (why the relay may refuse to start).**
+`EvaluateWebUIExposure` (`internal/config/config_validate.go:326-360`) refuses
+to start when **all three** hold: `security.auth_enabled: false`, a non-loopback
+`server.web_bind`, and `access_control.enabled: false` — unless
+`security.allow_insecure_bind: true` is set explicitly.
+
+**What actually happens with the unmodified example config** (verified on
+2026-12-24): `config.example.yaml` sets `auth_enabled: true`
+(`config.example.yaml:88`) with `web_bind: "0.0.0.0:8080"` and
+`access_control.enabled: false`, so the relay **starts normally** and logs two
+warnings — the non-loopback bind warning, and the F28 warning that credentials
+cross an unencrypted non-loopback link (`secure_cookies: false`). It does not
+refuse. For production, restrict `access_control.allowed_subnets`, bind to a
+loopback/overlay address, or serve the WebUI over HTTPS.
+
+## 9. Verify it works
+
+**1. The HTTP surface is up.** There is no `/health` endpoint — the route
+table (`internal/web/api.go:137-189`) has none. The documented liveness check
+is the public `GET /api/v1/auth/status` (response shape documented in
+[API.md](API.md), lines 145–176):
+
+```bash
+curl -s http://127.0.0.1:8080/api/v1/auth/status
+```
+
+Verified output on 2026-12-24 (adjust host:port to your `server.web_bind`):
+
+```json
+{"auth_broken":false,"auth_enabled":true,"authenticated":false,"password_max_bytes":72,"password_min_bytes":10,"secure_cookies":false,"setup_required":true,"version":"95dd17f"}
+```
+
+The `version` field reflects the `-ldflags` stamp from §3 (`setup_required`
+flips to `false` after you complete first-run setup, §8).
+
+**2. Mode 1 forwarding works.** Point a VNC client at the relay's virtual port
+for a registered device — the example config's `pi2-lab` listens on
+`<relay-ip>:5910` and forwards to `192.168.1.50:5900`. Verified locally on
+2026-12-24: with a device registered against a local test listener, connecting
+to the virtual port (15910) delivered the target's `RFB 003.008` banner
+through the relay. A real VNC client connection **(untested — needs a live
+VNC server target)**.
+
+**3. The device is visible in the WebUI.** Open `http://<web_bind>/` →
+**Devices** lists registered targets; **Sessions** shows live streams with
+RX/TX and RTT once a client connects.
+
+## 10. Uninstall, upgrade and rollback
+
+### systemd (Linux)
+
+**Uninstall** (derived from the paths the installer writes;
+**untested**). Back up `/etc/microvnc-relay/` first if you want to keep
+credentials and targets — `auth.json` lives there:
+
+```bash
+sudo systemctl disable --now microvnc-relay
+sudo rm /etc/systemd/system/microvnc-relay.service
+sudo rm -rf /etc/systemd/system/microvnc-relay.service.d   # Stage 2 drop-in
+sudo rm /usr/local/bin/microvnc-relay
+sudo rm -rf /etc/microvnc-relay
+sudo systemctl daemon-reload
+```
+
+The `uvnc` system user is not removed by the installer; delete it manually
+(`sudo userdel uvnc && sudo groupdel uvnc`) if you want a full cleanup.
+
+**Roll back Stage 2 → root** (from the installer's own header,
+`scripts/install-systemd.sh:9-11`):
+
+```bash
+sudo rm /etc/systemd/system/microvnc-relay.service.d/10-uvnc-stage2.conf
+sudo systemctl daemon-reload && sudo systemctl restart microvnc-relay
+```
+
+**Upgrade**: back up `/etc/microvnc-relay/` (`config.yaml`, `targets.yaml`,
+`auth.json`), keep the old binary until the new one runs, validate the config
+with `microvnc-relay -c /etc/microvnc-relay/config.yaml --check-config`, then
+replace the binary (re-running `scripts/install-systemd.sh` as root also
+re-applies the Stage 2 migration). Config migration notes — validation rules
+that can reject an older config, new optional keys, the `targets_file`
+deprecation window and the password-policy change — are in
+[UPGRADING.md](UPGRADING.md).
+
+### macOS / Windows
+
+No service manager integration is scripted for either platform. Stop the
+process (foreground Ctrl-C, `launchctl unload` on macOS, Task Scheduler end
+task on Windows), then delete the binary and its `config.yaml` / `targets.yaml`
+/ `auth.json`. Upgrading is a binary replacement; follow
+[UPGRADING.md](UPGRADING.md) for config changes.
+
+## 11. Limitations by platform
+
+| Capability | Linux | macOS | Windows |
+|---|---|---|---|
+| Zero-copy `splice(2)` fast path | Yes | No — userspace pooled-buffer path¹ | No — userspace pooled-buffer path¹ |
+| Hop 1 `TCP_INFO` RTT | Yes | No — reports 0 / unavailable² | No — reports 0 / unavailable² |
+| Live reload (SIGHUP) | Yes (`systemctl reload`, `--reload`) | Yes (`--reload`, `kill -HUP`)³ | No — restart instead⁴ |
+| systemd integration | Yes (unit + `scripts/install-systemd.sh`) | No (launchd instead) | No (Task Scheduler instead) |
+| Memory cgroup limits (`MemoryHigh`/`MemoryMax`) | Yes (shipped unit) | No | No |
+
+¹ `internal/proxy/proxy_other.go` (`//go:build !linux`): `spliceMetered`
+returns `handled=false` and increments `spliceFallbacks`; callers fall back to
+the userspace `sync.Pool` buffer path while preserving metering and half-close
+behavior. Bandwidth metering still works on macOS/Windows.
+
+² `internal/telemetry/tcpinfo_other.go` (`//go:build !linux`):
+`ExtractTCPInfoRTT` returns `(0, nil)` — Hop 1 RTT is a no-op off Linux.
+
+³ `cmd/microvnc-relay/signal_posix.go` (`//go:build !windows`): real
+`syscall.Kill(pid, SIGHUP)`; code-verified, not run on macOS hardware.
+
+⁴ `cmd/microvnc-relay/signal_windows.go:7-13`: `sendReloadSignal` returns
+"live reload via SIGHUP signal is not supported on Windows" and
+`isProcessAlive` returns `false`.
+
+The systemd row cites `packaging/systemd/microvnc-relay.service` and
+`scripts/install-systemd.sh`, which exist only for Linux targets.
