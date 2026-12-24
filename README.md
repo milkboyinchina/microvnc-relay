@@ -96,7 +96,7 @@ Many users compare tools based solely on binary size, but in production, what ma
 
 ## Real-World Hardware Benchmarks: Raspberry Pi 2 (`armv7l`)
 
-These measurements were captured directly on physical hardware (Raspberry Pi 2 Model B, quad-core Cortex-A7 @ 900MHz, Debian 12 Bookworm, NetBird mesh overlay):
+These measurements were captured directly on physical hardware on **2026-10-17** (Raspberry Pi 2 Model B, quad-core Cortex-A7 @ 900MHz, Debian 12 Bookworm, NetBird mesh overlay) under a stepped ramp of 0 → 2 → 5 → 10 concurrent streams with a 64 KB payload per stream. Source: `.agents/report/2026-10-17-stress-harness-phase2-remote-pi2.md` (lines 12–17, 26–27, 35–42). Newer Phase V rated-load and soak evidence (measured 2026-12-22) is in `.agents/report/2026-12-24-phase-v-final.md` (V7–V8) and the second table below:
 
 | Metric | Measured Physical Value | Target Budget | Status |
 |---|---|---|---|
@@ -110,6 +110,15 @@ These measurements were captured directly on physical hardware (Raspberry Pi 2 M
 | **Teardown & FD Reclamation** | Returned to **11 FDs** post-test | Zero socket leak | **PASS** (Zero zombie sessions) |
 | **Hop 2 TCP Dial RTT** | **1.61 ms – 3.21 ms** | Real-time SYN inspection | Microsecond precision |
 | **Disk & Swap Activity** | **0 bytes** (Zero disk writes) | Zero flash wear | **PASS** (MicroSD wearout protected) |
+
+### Phase V Rated Load & Soak (measured 2026-12-22)
+
+Source: `.agents/report/2026-12-24-phase-v-final.md` (V7–V8); raw artifacts under `.agents/report/phase-v-artifacts/`.
+
+| Test | Load | Measured Physical Value | Target Budget | Status |
+|---|---|---|---|---|
+| **V7 Rated Load** | 32 Mode 1 streams + 8 WebSocket clients | **11,388 KB RSS** at 32 sessions (**11,408 KB** post-teardown, ≈ 11.1 MB); **219 FDs**; **132 goroutines** | < 35 MB | **PASS** |
+| **V8 Soak** | 7 h 09 m / 808 stages (planned 24 h) | Max RSS **9,952 KB** (≈ 9.7 MB), flat across the run (3.3× under the 32,768 KB threshold) | < 32 MB | **PARTIAL PASS** (circuit breaker aborted after a workstation→Pi network flap; relay never faulted) |
 
 ### Resolution Independence: Why 1080p and 4K Do Not Inflate RAM
 
@@ -256,10 +265,10 @@ To ensure this daemon remains under 35MB RSS and never wears out MicroSD flash s
 | Platform | Architecture | System RAM | Process Budget | Measured RSS |
 |---|---|---|---|---|
 | **Raspberry Pi 1 (A/B/B+) & Pi Zero / Zero W** | ARMv6 (`armv6l` / `armhf`, `GOARM=6`) | 256MB – 512MB | < 25 MB | **Not yet measured** (build + QEMU verified; physical soak pending) |
-| **Raspberry Pi 2 / Orange Pi Zero LTS** | ARMv7 (`armv7l`, `GOARM=7`) | 256MB – 512MB | < 30 MB | **~8.9 MB** |
-| **Armbian TV Boxes** | ARMv7 / ARM64 | 512MB – 1GB | < 35 MB | **~9.5 MB** |
-| **Raspberry Pi 3/4/5** | ARM64 (`aarch64`) | 1GB – 8GB | < 35 MB | **~9.7 MB** |
-| **Linux Servers & Workstations** | x86-64 (`amd64`) | 1GB+ | < 40 MB | **~10.5 MB** |
+| **Raspberry Pi 2 / Orange Pi Zero LTS** | ARMv7 (`armv7l`, `GOARM=7`) | 256MB – 512MB | < 30 MB | **~8.9 MB** (Raspberry Pi 2, 10 streams, 2026-10-17; **11,388 KB** at 32 sessions / **11,408 KB** post-teardown, 2026-12-22; Orange Pi Zero LTS not yet measured) |
+| **Armbian TV Boxes** | ARMv7 / ARM64 | 512MB – 1GB | < 35 MB | **Not yet measured** |
+| **Raspberry Pi 3/4/5** | ARM64 (`aarch64`) | 1GB – 8GB | < 35 MB | **Not yet measured** |
+| **Linux Servers & Workstations** | x86-64 (`amd64`) | 1GB+ | < 40 MB | **Not yet measured** |
 
 ---
 
