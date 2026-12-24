@@ -61,7 +61,7 @@ Evidence: `.agents/report/2026-12-24-phase-v-final.md` (V1–V11 matrix) and `.a
 
 - Rated-load RSS verified on a physical Raspberry Pi 2 (ARMv7): 32 Mode 1 streams + 8 WebSocket clients peaked at 11,360 KB RSS (11,388 KB at 32 sessions with 7 WS; 11,408 KB post-teardown), with 219 FDs and 132 goroutines — far under the 35 MB budget (V7 PASS).
 - Soak evidence: 7 h 09 m / 808 stages (of a planned 24 h) with max RSS 9,952 KB flat; the circuit-breaker abort was a workstation→Pi network flap and the relay never faulted (V8 PARTIAL PASS, accepted by the operator).
-- The systemd `MemoryHigh=32M`/`MemoryMax=48M` chain is now enforced on the Pi 2: the DTB bootargs carried `cgroup_disable=memory`, `cgroup_enable=memory` was added to `cmdline.txt`, and after reboot the memory controller is active with the limits persisting across restart and SIGHUP (V9 FIXED).
+- The systemd `MemoryHigh=32M`/`MemoryMax=48M` chain was **verified effective on the Pi 2** during Phase V: the DTB bootargs carried `cgroup_disable=memory`, `cgroup_enable=memory` was added to `cmdline.txt`, and after reboot the memory controller is active with the limits persisting across restart and SIGHUP (V9 FIXED). Caveat: the Pi was afterwards restored to its pre-lease deployment, whose older unit predates those directives (finding F-V-04, still open) — so the memory controller is active on that host but the two limits are not currently set by its deployed unit.
 - The Pi 1/Zero (ARMv6) physical soak remains deferred pending hardware (V10 DEFERRED).
 
 ### Documentation
