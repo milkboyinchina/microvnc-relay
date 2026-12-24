@@ -33,6 +33,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - Go toolchain bumped to 1.26.12 (`go.mod`) to clear four Go standard-library `net/http` vulnerabilities reported by govulncheck v1.11.0: GO-2026-7052, GO-2026-7051, GO-2026-7049 and GO-2026-6859. No application code change.
+- Content Security Policy no longer allows inline styles: all 14 inline `style=` attributes moved to CSS classes (`.is-hidden`, `.setup-hint`, `.setup-note`), and `style-src 'unsafe-inline'` was dropped from the header (refactor-hardening R-D05, closed in Phase E).
+
+### WebUI (refactor-hardening Phase D)
+
+- Runtime identity in the dashboard: version, Go version, OS and architecture come from `/api/v1/metrics` (REST fallback when the WebSocket is down); the hardcoded `v0.1.0-alpha` and `ARMv7 / Linux` labels are gone.
+- New `GET /api/v1/metrics/history` (auth-protected, `no-store`, 1,440 one-minute buckets from the existing ring) feeds a 24 h bandwidth chart aggregated into at most 240 six-minute bars; the history is never included in the 1 Hz WebSocket payload.
+- Global 401 handling: a timer registry clears every scheduled task, the socket is nulled before close, the login modal opens focused, and re-login re-initializes exactly once.
+- WebSocket badge states (`Connecting`/`Live`/`Stale`/`Reconnecting`/`Paused`/`Signed out`) with capped exponential backoff (1-30 s) that pauses while the tab is hidden or the user is signed out.
+- `POST /api/v1/system/reset-counters` now takes `?scope=all|traffic|logs` (default `all`); "Reset Meters" and "Clear Logs" each confirm their own scope.
+- Device form hardening: slug validation mirroring the server rule, conditional Mode 1/Mode 2 fields with live hints, inline per-field errors, guarded in-flight submit.
+- Accessibility: dialog roles with focus trap/ESC/return-focus, `aria-live` toasts, skip link, `:focus-visible`, table captions, `prefers-reduced-motion`.
+- Responsive layouts at 320/768/1440 px, toast cap (3) with duplicate collapse, table sort/filter with `aria-sort`, log auto-refresh with pause-on-scroll, subsystem gauges (heap, WS clients, Mode 2 pending, admission rejects, splice) and a dismissable bind-error banner.
+- Frontend split into zero-build ES modules (`app.js`, `util.js`, `api.js`) covered by 28 `node:test` cases; workflow and manual QA matrix documented in `web/README.md`.
+
+### Documentation & tests (refactor-hardening Phase E)
+
+- New docs: `docs/API.md` + OpenAPI 3.1 spec (18 operations, request schemas split from responses, script-verified anchors), `docs/CONFIGURATION.md` (all 55 config keys), `docs/QUICKSTART.md`, `docs/TROUBLESHOOTING.md`, `docs/UPGRADING.md`; README/BLUEPRINT/CHANGELOG reconciled.
+- Contributor docs: `CONTRIBUTING.md`, `CODEOWNERS`, issue and PR templates.
+- Tests: logger-clone concurrency, SIGHUP-reload-under-traffic (torn-read detector), HTTP security matrix (JSON 401 without `Allow` leak, headless mode, ACL, `SameSite=Strict` cookie, exact CSP), CLI `run()` extraction with exit-code parity tests, and four new fuzz targets (`FuzzReadMode2ID`, `FuzzWSFrame`, `FuzzDeviceJSON`, `FuzzAuthJSON`) wired into CI.
+- Benchmarks with allocation reporting (splice ~373 MB/s, userspace metered forwarder, meter tick, telemetry payload) and a CI coverage job (SHA-pinned artifact upload).
+- `mode2_id` now validated as 0-999999 and `port`/`virtual_port` as 0 or 1-65535 (documented reverse-only exceptions); negative values rejected.
 
 ### Gate 0 — Phase 1 Audit Hardening
 
