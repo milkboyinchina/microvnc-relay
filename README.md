@@ -168,7 +168,7 @@ sudo systemctl start microvnc-relay
 
 ```yaml
 # /etc/microvnc-relay/targets.yaml
-devices:
+targets:
   - id: "workbench-pi"
     name: "Workbench Pi 2"
     host: "192.168.1.50"
