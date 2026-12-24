@@ -17,8 +17,9 @@ HUB_API="http://127.0.0.1:18080"
 DMZ_API="http://127.0.0.1:18081"
 
 # Keep bind-mounted config writes owned by the host user.
-export HOST_UID="$(id -u)"
-export HOST_GID="$(id -g)"
+HOST_UID="$(id -u)"
+HOST_GID="$(id -g)"
+export HOST_UID HOST_GID
 
 HUB_TARGETS_BACKUP=""
 DMZ_TARGETS_BACKUP=""

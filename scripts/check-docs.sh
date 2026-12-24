@@ -155,7 +155,9 @@ if [[ -z "$stale_go" ]]; then
     pass "3 version drift: no 1.26.10 references (go.mod requires $required_go)"
 else
     fail "3 version drift: stale 1.26.10 references found"
-    echo "$stale_go" | sed 's/^/  /'
+    while IFS= read -r line; do
+        echo "  $line"
+    done <<< "$stale_go"
 fi
 
 # ---------------------------------------------------------------------------

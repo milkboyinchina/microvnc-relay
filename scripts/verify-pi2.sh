@@ -35,7 +35,7 @@ else
 fi
 
 # 2. File Descriptor & Kernel Memory Inspection
-FD_COUNT=$(ls -1 "/proc/$PID/fd" 2>/dev/null | wc -l)
+FD_COUNT=$(find "/proc/$PID/fd" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
 echo "==> Socket & File Descriptors Open: $FD_COUNT"
 
 CGROUP_MEM=$(cat /sys/fs/cgroup/memory.current 2>/dev/null || cat /sys/fs/cgroup/memory/memory.usage_in_bytes 2>/dev/null || echo "n/a")

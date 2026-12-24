@@ -576,7 +576,7 @@ func TestDeviceCRUDPersistFailureReturns500AndRollsBack(t *testing.T) {
 	}
 
 	configPath := filepath.Join(dir, "config.yaml")
-	configYAML := fmt.Sprintf(`
+	configYAML := `
 server:
   web_bind: "127.0.0.1:0"
   vnc_bind: "127.0.0.1"
@@ -596,7 +596,7 @@ devices:
     port: 5900
     virtual_port: 5910
     enabled: true
-`)
+`
 	if err := os.WriteFile(configPath, []byte(configYAML), 0640); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
@@ -675,7 +675,7 @@ devices:
 func TestDeviceActivationFailureRollsBack(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.yaml")
-	configYAML := fmt.Sprintf(`
+	configYAML := `
 server:
   web_bind: "127.0.0.1:0"
   vnc_bind: "127.0.0.1"
@@ -688,7 +688,7 @@ features:
 security:
   auth_enabled: false
 devices: []
-`)
+`
 	if err := os.WriteFile(configPath, []byte(configYAML), 0640); err != nil {
 		t.Fatalf("write config: %v", err)
 	}

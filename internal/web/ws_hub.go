@@ -127,17 +127,6 @@ func (c *wsClient) writeTextFrame(payload []byte) error {
 	return c.writeFrame(0x1, payload)
 }
 
-func (c *wsClient) writeCloseFrame(code uint16, reason string) error {
-	if len(reason) > 123 {
-		reason = reason[:123]
-	}
-	var closeBuf [125]byte
-	payload := closeBuf[:2+len(reason)]
-	binary.BigEndian.PutUint16(payload[:2], code)
-	copy(payload[2:], reason)
-	return c.writeFrame(0x8, payload)
-}
-
 func (c *wsClient) writePongFrame(payload []byte) error {
 	return c.writeFrame(0xA, payload)
 }
