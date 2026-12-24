@@ -213,7 +213,7 @@ func startLoopback(n int) *loopbackEngine {
 		} else if attempt >= 4 {
 			panic(err)
 		}
-		m1.Stop(context.Background())
+		_ = m1.Stop(context.Background())
 	}
 }
 
@@ -251,10 +251,10 @@ func loopbackConfig(n int) *config.Config {
 
 func (e *loopbackEngine) stop() {
 	if e.mode1 != nil {
-		e.mode1.Stop(context.Background())
+		_ = e.mode1.Stop(context.Background())
 	}
 	if e.mode2 != nil {
-		e.mode2.Stop(context.Background())
+		_ = e.mode2.Stop(context.Background())
 	}
 }
 
@@ -686,7 +686,10 @@ func runThroughput(ctx context.Context, log *slog.Logger) error {
 		if err != nil {
 			return fmt.Errorf("write after %d bytes: %w", tx, err)
 		}
-		tx += uint64(n)
+		if n <= 0 {
+			return fmt.Errorf("write after %d bytes: wrote %d bytes", tx, n)
+		}
+		tx += uint64(n) // #nosec G115 -- n > 0 checked above
 	}
 	el := time.Since(start).Seconds()
 	mbps := float64(tx) / el / 1024 / 1024

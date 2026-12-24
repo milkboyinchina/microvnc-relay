@@ -37,7 +37,7 @@ func checkConfigFileMode(path string) {
 func Load(path string) (*Config, error) {
 	cfg := DefaultConfig()
 
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) // #nosec G304 -- operator-configured config file path
 	if err != nil {
 		return nil, fmt.Errorf("read config file: %w", err)
 	}

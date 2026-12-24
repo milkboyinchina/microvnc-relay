@@ -18,13 +18,13 @@ func isRoot() bool {
 // openPIDFileForRead opens path read-only without following symlinks, so a
 // planted link cannot redirect the reload logic to an unrelated file.
 func openPIDFileForRead(path string) (*os.File, error) {
-	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0) // #nosec G304 -- PID file path comes from fixed runtime/config directories and refuses symlinks
 }
 
 // createPIDFile creates or truncates path without following symlinks and with
 // owner-only permissions.
 func createPIDFile(path string) (*os.File, error) {
-	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
+	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600) // #nosec G304 -- PID file path comes from fixed runtime/config directories and refuses symlinks
 }
 
 // verifyProcessName checks /proc/<pid>/comm before we signal a PID taken from

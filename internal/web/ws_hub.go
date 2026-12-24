@@ -2,7 +2,7 @@ package web
 
 import (
 	"bufio"
-	"crypto/sha1"
+	"crypto/sha1" // #nosec G505 -- RFC 6455 requires SHA-1 for Sec-WebSocket-Accept; not used as a security primitive
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -103,12 +103,12 @@ func (c *wsClient) writeFrameLocked(opcode byte, payload []byte) error {
 	length := len(payload)
 	switch {
 	case length <= 125:
-		header = append(header, byte(length))
+		header = append(header, byte(length)) // #nosec G115 -- case guards length <= 125
 	case length <= 65535:
-		header = append(header, 126, byte(length>>8), byte(length))
+		header = append(header, 126, byte(length>>8), byte(length)) // #nosec G115 -- case guards length <= 65535
 	default:
 		header = append(header, 127)
-		binary.BigEndian.PutUint64(header[2:10], uint64(length))
+		binary.BigEndian.PutUint64(header[2:10], uint64(length)) // #nosec G115 -- length is non-negative
 		header = header[:10]
 	}
 
@@ -356,7 +356,7 @@ func (h *WSHub) HandleUpgrade(w http.ResponseWriter, r *http.Request) error {
 		return fmt.Errorf("hijack error: %w", err)
 	}
 
-	hash := sha1.New()
+	hash := sha1.New() // #nosec G401 -- RFC 6455 requires SHA-1 for Sec-WebSocket-Accept; not used as a security primitive
 	hash.Write([]byte(key + wsMagicGUID))
 	acceptKey := base64.StdEncoding.EncodeToString(hash.Sum(nil))
 

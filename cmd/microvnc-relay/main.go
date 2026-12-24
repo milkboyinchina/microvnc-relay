@@ -555,7 +555,7 @@ func findRunningPID(configPath, explicit string) (int, string, error) {
 func writePIDFile(configPath, explicit string) string {
 	pidStr := fmt.Sprintf("%d\n", os.Getpid())
 	for _, p := range pidFileCandidates(configPath, explicit) {
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
 			continue
 		}
 		f, err := createPIDFile(p)

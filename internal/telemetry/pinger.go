@@ -149,7 +149,7 @@ func defaultJitter(d time.Duration) time.Duration {
 	}
 	// +/-20% spreads probes from many relays so a shared target does not see a
 	// synchronized burst every interval.
-	factor := 0.8 + rand.Float64()*0.4
+	factor := 0.8 + rand.Float64()*0.4 // #nosec G404 -- probe jitter only; not security-sensitive
 	return time.Duration(float64(d) * factor)
 }
 
@@ -157,7 +157,7 @@ func randomInitialOffset(d time.Duration) time.Duration {
 	if d <= 0 {
 		return 0
 	}
-	return time.Duration(rand.Float64() * float64(d))
+	return time.Duration(rand.Float64() * float64(d)) // #nosec G404 -- probe jitter only; not security-sensitive
 }
 
 // Start launches the bounded background probe scheduler if

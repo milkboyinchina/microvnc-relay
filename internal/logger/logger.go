@@ -359,13 +359,13 @@ func newRotatingFileWriter(path string, maxSizeMB int, maxBackups int) (*rotatin
 }
 
 func (rw *rotatingFileWriter) openExistingOrNew() error {
-	f, err := os.OpenFile(rw.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0640)
+	f, err := os.OpenFile(rw.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		return err
 	}
 	info, err := f.Stat()
 	if err != nil {
-		f.Close()
+		_ = f.Close()
 		return err
 	}
 	rw.file = f

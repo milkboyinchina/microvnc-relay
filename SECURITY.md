@@ -139,9 +139,8 @@ Controls currently in place (plan findings F24/F25):
   are installed at fixed module versions; `govulncheck` runs on every push/PR.
 - **Dependency automation.** `.github/dependabot.yml` tracks the `gomod` and
   `github-actions` ecosystems on a weekly schedule.
-- **Static analysis.** `go vet`, `staticcheck`, `gosec`, and `actionlint` run
-  in CI (lint gates start non-blocking and are flipped to required once the
-  backlog is triaged — see the plan).
+- **Static analysis.** `go vet`, `staticcheck`, `gosec`, `actionlint`, and
+  `shellcheck` run as blocking CI gates on every push/PR.
 
 ### Planned for Phase 4 (not yet implemented)
 

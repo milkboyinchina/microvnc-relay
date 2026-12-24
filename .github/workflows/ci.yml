@@ -155,13 +155,11 @@ jobs:
       - name: Scan
         run: govulncheck ./...
 
-  # Lint gates start non-blocking (continue-on-error) so the current backlog
-  # can be triaged; flip to required once the tree is clean (plan P0-2).
+  # Lint gates are blocking: the pre-existing backlog was cleared (plan P0-2).
   staticcheck:
     name: staticcheck
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    continue-on-error: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
@@ -177,7 +175,6 @@ jobs:
     name: gosec
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    continue-on-error: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
@@ -193,7 +190,6 @@ jobs:
     name: actionlint
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    continue-on-error: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
@@ -209,7 +205,6 @@ jobs:
     name: shellcheck
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    continue-on-error: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Lint shell scripts

@@ -288,7 +288,15 @@ func readProcessRSSBytes() uint64 {
 	if len(fields) >= 2 {
 		residentPages, err := strconv.ParseUint(fields[1], 10, 64)
 		if err == nil {
-			return residentPages * uint64(os.Getpagesize())
+			pageSize := os.Getpagesize()
+			if pageSize <= 0 {
+				return 0
+			}
+			pages := uint64(pageSize) // #nosec G115 -- validated positive OS page size
+			if residentPages > ^uint64(0)/pages {
+				return 0
+			}
+			return residentPages * pages
 		}
 	}
 	return 0

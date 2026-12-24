@@ -38,7 +38,7 @@ func ResolveTargetsPath(configPath, explicitOverride string) string {
 
 // LoadTargetsFile reads and parses a standalone targets.yaml file.
 func LoadTargetsFile(path string) ([]DeviceConfig, error) {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) // #nosec G304 -- operator-configured targets file path
 	if err != nil {
 		return nil, err
 	}

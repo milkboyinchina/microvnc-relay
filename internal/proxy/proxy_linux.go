@@ -20,14 +20,14 @@ import (
 func spliceRaw(rfd int, roff *int64, wfd int, woff *int64, length int, flags int) (int64, error) {
 	r0, _, errno := unix.Syscall6(
 		unix.SYS_SPLICE,
-		uintptr(rfd), uintptr(unsafe.Pointer(roff)),
-		uintptr(wfd), uintptr(unsafe.Pointer(woff)),
+		uintptr(rfd), uintptr(unsafe.Pointer(roff)), // #nosec G103 -- raw syscall argument required by splice(2); pointers stay live for the call
+		uintptr(wfd), uintptr(unsafe.Pointer(woff)), // #nosec G103 -- raw syscall argument required by splice(2); pointers stay live for the call
 		uintptr(length), uintptr(flags),
 	)
 	if errno != 0 {
 		return 0, errno
 	}
-	return int64(r0), nil
+	return int64(r0), nil // #nosec G115 -- splice(2) returns a non-negative byte count bounded by the requested chunk
 }
 
 const (
@@ -161,14 +161,17 @@ func spliceMetered(
 			if writeErr != nil {
 				return true, total, spliceStreamError("splice", writeErr)
 			}
-			if m == 0 {
+			if m <= 0 {
+				if m < 0 {
+					return true, total, fmt.Errorf("splice: negative byte count %d", m)
+				}
 				return true, total, io.ErrUnexpectedEOF
 			}
 
 			remaining -= m
 			total += int64(m)
 			if onBytes != nil {
-				onBytes(uint64(m))
+				onBytes(uint64(m)) // #nosec G115 -- m > 0 verified above
 			}
 		}
 	}

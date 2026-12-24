@@ -648,7 +648,7 @@ func (a *AuthManager) RevokeOtherSessions(keepToken string) int {
 var dummyHashCache sync.Map // map[int][]byte
 
 // dummyPassword is the throwaway plaintext hashed for the timing equalizer.
-const dummyPassword = "microvnc-relay-timing-equalizer"
+const dummyPassword = "microvnc-relay-timing-equalizer" // #nosec G101 -- throwaway hash input for timing equalization, not a credential
 
 // dummyPasswordHash returns a cached dummy bcrypt hash at cost.
 func dummyPasswordHash(cost int) []byte {
@@ -920,7 +920,7 @@ func (a *AuthManager) SetSessionCookie(w http.ResponseWriter, token string) {
 	if timeoutMin <= 0 {
 		timeoutMin = 1440
 	}
-	http.SetCookie(w, &http.Cookie{
+	http.SetCookie(w, &http.Cookie{ // #nosec G124 -- HttpOnly and SameSite are set; Secure follows security.secure_cookies for LAN/HTTP deployments
 		Name:     a.ActiveSessionCookieName(),
 		Value:    token,
 		Path:     "/",
@@ -936,7 +936,7 @@ func (a *AuthManager) SetSessionCookie(w http.ResponseWriter, token string) {
 // during the __Host- transition regardless of which one the browser holds.
 func (a *AuthManager) ClearSessionCookie(w http.ResponseWriter) {
 	for _, name := range []string{sessionCookieName, secureSessionCookieName} {
-		http.SetCookie(w, &http.Cookie{
+		http.SetCookie(w, &http.Cookie{ // #nosec G124 -- HttpOnly and SameSite are set; Secure follows security.secure_cookies for LAN/HTTP deployments
 			Name:     name,
 			Value:    "",
 			Path:     "/",
