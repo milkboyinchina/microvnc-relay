@@ -3,6 +3,3 @@ contact_links:
   - name: Security vulnerability
     url: https://github.com/milkboyinchina/microvnc-relay/blob/main/SECURITY.md
     about: Please report security issues privately following SECURITY.md, never in a public issue.
-  - name: Question or general discussion
-    url: https://github.com/milkboyinchina/microvnc-relay/discussions
-    about: Ask usage questions or discuss ideas before filing a feature request.
