@@ -13,7 +13,7 @@
 - **Tier 1 (Primary Edge Target)**: Raspberry Pi 1 / Pi Zero (`armv6l` / `armhf`, `GOARM=6`), Raspberry Pi 2 (`armv7l`, `GOARM=7`), Orange Pi Zero LTS, 32-bit Armbian TV boxes.
 - **Tier 2 (Secondary Target)**: ARM64 (Raspberry Pi 3/4/5, Armbian Rockchip/Allwinner), x86-64 Linux, and Windows x64.
 - **RAM Constraint**: Strictly **< 256MB system limit** (Process RSS budget: **< 35MB at rated load** — ≤32 concurrent streams, ≤8 WebSocket clients — plus a documented kernel-memory envelope: `F_SETPIPE_SZ`-shrunk 16KB/pipe splice buffers + socket buffers; empirically measured at **~8.97 MB** across 10 concurrent streams on Raspberry Pi 2.
-  - **Gate 0 (Pi 2) — code-complete, evidence not closed**: CI is green on `f9a6a65` (run 39535071455), including amd64 race/vet, QEMU arm32, GOARM=6 QEMU, cross-builds, govulncheck (Go 1.26.10), fuzz, and the dev compose harness. The committed 24h soak artifact reports 2,920 stages, max RSS **10,084 KB**, and no circuit breaker, but its producing runner is not yet reconciled with `scripts/soak.sh`. Rated-load (32 streams × 64 KB + 8 WebSocket clients) RSS and the systemd `MemoryHigh=32M`/`MemoryMax=48M` chain remain **unverified** — no supporting artifact exists, and the deployed unit used `GOMEMLIMIT=48MiB`/`MemoryMax=128M` with the memory cgroup unavailable.
+  - **Gate 0 (Pi 2) — code-complete, evidence closed** (Phase V, 2026-12-24): rated-load RSS and the systemd memory chain were verified on a physical Raspberry Pi 2. Rated load (32 Mode 1 streams × 64 KB + 8 WebSocket clients) peaked at **11,360 KB** RSS (`VmHWM` 11,360 KB; 11,388 KB at 32 sessions with 7 WS; 11,408 KB post-teardown), with 219 FDs and 132 goroutines — well under the < 35MB budget (V7 PASS). The systemd `MemoryHigh=32M`/`MemoryMax=48M` chain was verified effective after enabling the memory cgroup via `cgroup_enable=memory` in `/boot/firmware/cmdline.txt`; limits persisted across restart and SIGHUP (V9 PASS). The 7 h 09 m / 808-stage soak reported max RSS **9,952 KB**, flat across the run (V8 PARTIAL PASS; the circuit breaker aborted after a workstation→Pi network flap and the relay never faulted). Evidence: `.agents/report/2026-12-24-phase-v-final.md` (V7/V8/V9) and `.agents/report/2026-12-22-phase-v-qa.md`; summarized in `CHANGELOG.md` and `README.md`. Caveat: the Pi was afterwards restored to its pre-lease deployment, whose older unit lacks `MemoryHigh`/`MemoryMax` (F-V-04, open).
   - **Gate 0 (Pi 1/Zero ARMv6)**: **deferred** — pending hardware provisioning. Cross-compile (`GOARM=6`) verified in CI, the QEMU `linux/arm/v7` + `GOARM=6` suite passes, and the binary starts on a Pi 2 (ARMv7) without `SIGILL`. Physical Pi 1/Zero soak and 256MB envelope measurement are not yet run; expected to work on Pi 1 hardware.
 - **Storage Protection**: **Zero data caching**. MicroSD and eMMC flash writes are avoided; logs and telemetry remain in fixed-size RAM ring buffers unless explicitly enabled.
 
@@ -83,9 +83,9 @@ The project is organized into **4 incremental phases plus a Gate 0 hardening pas
 > **Hardware verification backlog (Gate 0, deferred)**:
 > - **Pi 1/Zero (ARMv6)** soak: deferred pending hardware provisioning. Cross-compile, QEMU `GOARM=6` tests, and Pi 2 no-SIGILL smoke test pass; physical Pi 1/Zero validation remains pending. Expected to work on Pi 1.
 >   - **Smoke test (substitute)**: GOARM=6 binary starts on Pi 2 (ARMv7) without SIGILL. The earlier RSS/stream figures are retracted pending a reproducible transcript. Not a substitute for a 24h soak on 256 MB hardware; memory envelope on Pi 1/Zero remains unverified.
-> - **Systemd sandbox**: the committed unit uses `GOMEMLIMIT=24MiB` + `MemoryHigh=32M`/`MemoryMax=48M`, but this chain has **not been verified on a real host**. The only deployment evidence used `GOMEMLIMIT=48MiB`/`MemoryMax=128M`, and the memory cgroup was not mounted on that Pi OS image (limits inert). Treat the 32M/48M chain as unverified until `systemctl show`/cgroup output is attached.
-> - **Rated-load RSS**: **outstanding**. A 32-stream + 8-WebSocket-client measurement on HEAD is required before the <35MB rated-load claim can be used. No artifact currently supports the previously quoted 8,092 KB figure.
-> - **Memory cgroup**: not available on the deployed Pi OS image; `GOMEMLIMIT=24MiB` and `GOGC=50` remain the primary RSS controls.
+> - **Systemd sandbox**: the committed unit uses `GOMEMLIMIT=24MiB` + `MemoryHigh=32M`/`MemoryMax=48M`. Verified effective on the physical Pi 2 in Phase V (V9): after `cgroup_enable=memory` was appended to `/boot/firmware/cmdline.txt`, the memory controller became active, `memory.high=32M`/`memory.max=48M` were present under the service cgroup and persisted across `systemctl restart` and SIGHUP, with `/etc` + `/run` writable and `/usr` read-only in the service namespace. Caveat: the Pi was afterwards restored to its pre-lease deployment, whose older unit (Oct 20) predates these directives — the memory controller is active on the host but the deployed unit does not currently set the two limits (F-V-04, open). Evidence: `.agents/report/2026-12-24-phase-v-final.md` (V9) and `.agents/report/2026-12-22-phase-v-qa.md`.
+> - **Rated-load RSS**: **verified** (V7 PASS) on a physical Pi 2 with a freshly built HEAD `armv7` binary: 32 Mode 1 streams + 8 WebSocket clients peaked at **11,360 KB** RSS (`VmHWM` 11,360 KB), with 11,388 KB at 32 sessions with 7 WS and 11,408 KB post-teardown; 219 FDs and 132 goroutines. The previously quoted 8,092 KB figure was retracted and is superseded by these measurements. Evidence: `.agents/report/2026-12-24-phase-v-final.md` (V7) and `.agents/report/2026-12-22-phase-v-qa.md` (V7).
+> - **Memory cgroup**: enabled on the Pi 2 during Phase V (`cgroup_enable=memory` in `/boot/firmware/cmdline.txt`, kept as a user-approved improvement); the restored deployment's older unit does not set `MemoryHigh`/`MemoryMax` (F-V-04, open), so those limits are not currently applied there.
 
 ---
 
@@ -180,7 +180,7 @@ The project is organized into **4 incremental phases plus a Gate 0 hardening pas
 - **Cross-Compilation**: Native `GOOS=linux GOARCH=arm GOARM=6/7 CGO_ENABLED=0` builds static binaries with zero `glibc` dependencies.
 - **Kernel Zero-Copy (with documented trade-off)**: The Gate 0 forwarding path uses Linux `splice(2)` with per-direction 16KB pipes and meters bytes from the syscall return values, so live 1Hz telemetry works without userspace copies. `max_session_kbps` (QoS pacing) is the only mode that intentionally uses the userspace pooled-buffer path. Non-Linux, non-TCP, or splice-setup failures fall back to `io.Copy`/the pooled path. `sync.Pool` is allocation *reuse*, not admission control — concurrency is bounded by the admission caps.
 - **Single Executable**: WebUI assets are compiled directly into the binary via `//go:embed`.
-- **Memory Ceiling (testable contract, audit-aligned)**: **< 35MB process RSS at rated load** (≤32 concurrent streams, ≤8 WebSocket clients) **plus a documented kernel-memory envelope** (`F_SETPIPE_SZ`-shrunk 16KB/pipe splice buffers + socket buffers), re-measured under netem stress on physical Pi 2 and Pi 1/Zero at each phase gate. Enforced by the chain: `GOMEMLIMIT=24MiB` (a soft Go-heap ceiling — worst-case RSS ≈ non-heap base of ~8–10MB binary text/stacks + limit; the previous 48MiB allowed ~13MB of overshoot) + `GOGC=50` + systemd `MemoryHigh=32M` (throttle) + `MemoryMax=48M` (hard backstop — verify the memory cgroup is enabled on Pi OS, as some images default to `cgroup_disable=memory`, making both limits inert). RSS, `runtime.MemStats`, and cgroup memory are three different measures — never claim one using another.
+- **Memory Ceiling (testable contract, audit-aligned)**: **< 35MB process RSS at rated load** (≤32 concurrent streams, ≤8 WebSocket clients) **plus a documented kernel-memory envelope** (`F_SETPIPE_SZ`-shrunk 16KB/pipe splice buffers + socket buffers); re-measure on physical hardware at each phase gate (Phase V measured rated load on Pi 2; ARMv6 Pi 1/Zero remains deferred pending hardware). Enforced by the chain: `GOMEMLIMIT=24MiB` (a soft Go-heap ceiling — worst-case RSS ≈ non-heap base of ~8–10MB binary text/stacks + limit; the previous 48MiB allowed ~13MB of overshoot) + `GOGC=50` + systemd `MemoryHigh=32M` (throttle) + `MemoryMax=48M` (hard backstop — verify the memory cgroup is enabled on Pi OS, as some images default to `cgroup_disable=memory`, making both limits inert). RSS, `runtime.MemStats`, and cgroup memory are three different measures — never claim one using another.
 
 ### Development Debug Bridge (Compile-Time Gated)
 - To trace memory leaks and mock RFB streams during development without exposing attack surfaces or consuming memory in production:
@@ -340,11 +340,11 @@ chain:                             # Phase 2a — chain API listener & trust mod
 
 ### Memory Footprint Profiles (Raspberry Pi 2 `armv7l`)
 
-> **Measurement honesty (audit)**: the **Full Stack** row's 24h soak artifact reports max RSS 10,084 KB. The rated-load (32 streams + 8 WebSocket clients) figure is **outstanding** and the previously quoted 8,092 KB is retracted until a dated HEAD measurement exists. The **Dashboard Only** row is an estimate pending re-measurement (its load range overlapping Full Stack was flagged as inconsistent). ARMv6 (Pi 1/Zero) measurements are **deferred** — pending hardware. The 35MB contract is defined at rated load with a documented kernel-memory envelope (§3), not as an idle-state claim.
+> **Measurement honesty (audit)**: Phase V measured rated load on a physical Pi 2 on 2026-12-22 (V7): 32 Mode 1 streams + 8 WebSocket clients peaked at **11,360 KB** RSS (`VmHWM` 11,360 KB), 11,388 KB at 32 sessions with 7 WS, 11,408 KB post-teardown. The 7 h 09 m soak (V8, 808 stages) reported max RSS **9,952 KB**, flat across the run. The previously quoted 8,092 KB rated-load figure was retracted and is superseded by V7. The **Dashboard Only** row remains an **estimate** pending re-measurement (its load range overlapping Full Stack was flagged as inconsistent). ARMv6 (Pi 1/Zero) measurements are **deferred** — pending hardware. The 35MB contract is defined at rated load with a documented kernel-memory envelope (§3), not as an idle-state claim.
 
 | Operational Profile | Active Features | Idle RAM (RSS) | Active Load (2–10 Streams) | Use Case |
 |---|---|---|---|---|
-| **Full Stack** | WebUI + Telemetry + Mode 1 & 2 | **~8.66 MB** *(Measured on Pi 2)* | **~8.80 MB (2 streams)** / **~8.97 MB (10 streams)** | Default deployment, rich management |
+| **Full Stack** | WebUI + Telemetry + Mode 1 & 2 | **~8.66 MB** *(Measured on Pi 2)* | **~8.80 MB (2 streams)** / **~8.97 MB (10 streams)**; **~11.1 MB (rated load: 32 streams + 8 WS, V7)** | Default deployment, rich management |
 | **Dashboard Only** | WebUI + Telemetry (noVNC disabled) | ~7.5 MB – 8.5 MB | ~8.8 MB – 10.0 MB | Native VNC viewers only (TigerVNC/RealVNC) |
 | **Headless Pure Relay** | Mode 1 / 2 only (WebUI & noVNC OFF) | **~5.0 MB – 6.5 MB** | **~6.5 MB – 8.0 MB** | **Ultra-constrained 256MB SBCs & IoT gateways** |
 
@@ -387,7 +387,7 @@ To ensure the daemon runs 24/7 indefinitely without memory growth or SD card fai
    - Returns microsecond-precision smoothed RTT without transmitting extra network packets.
 2. **Hop 2 (Relay ↔ Target VNC Server / Downstream Relay)**:
    - Periodic non-intrusive TCP connection handshake (SYN ➔ SYN/ACK) executed every 15–30s via a bounded 4-worker semaphore.
-   - Differentiates the Phase 2a multi-state taxonomy (`ok`, `refused`, `timeout`, `host_unreachable`, `net_unreachable`, `dns_error`, `local_error`, `unsupported`, `unknown`); timeouts classify via `net.Error.Timeout()`, and chained targets are diagnosed via `chain/status` — never by probing the data-plane port.
+   - Current per-target probe status records `online`, `target_rtt_ms`, `last_checked`, and `last_error` (a boolean reachability/RTT model). The Phase 2a nine-state taxonomy (`ok`, `refused`, `timeout`, `host_unreachable`, `net_unreachable`, `dns_error`, `local_error`, `unsupported`, `unknown`), timeout classification via `net.Error.Timeout()`, and chained-target diagnosis via `chain/status` are **planned but not implemented yet**.
    - The binary is non-root compatible and works inside rootless containers. The shipped systemd unit is hardened and the installer migrates it to a dedicated `uvnc` service user (Stage 2, `CAP_NET_BIND_SERVICE` only) by default; `--keep-root` keeps the Stage 1 root unit.
 3. **Bandwidth Metering**:
    - The Linux fast path counts bytes from `splice(2)` return values (`spliceMetered`); the userspace fallback counts after pooled-buffer `Read`/`Write`. Counters are pushed to the WebUI every second over WebSocket. `MeteredConn` is a test/utility wrapper and is not used on the production fast path.
@@ -416,16 +416,23 @@ microvnc-relay/
 ├── cmd/
 │   ├── microvnc-relay/
 │   │   ├── main.go               # CLI entrypoint, flags (--reload, --check-config), lifecycle
+│   │   ├── main_test.go
+│   │   ├── pidfile_unix.go       # PID file handling (Unix)
+│   │   ├── pidfile_windows.go    # PID file handling (Windows)
 │   │   ├── signal_posix.go       # POSIX SIGHUP reload & PID signaling
 │   │   ├── signal_windows.go     # Windows signal stubs
 │   │   ├── debug_dev.go          # Development debug bridge (//go:build dev)
 │   │   └── debug_prod.go         # Production no-op stubs (//go:build !dev)
-│   └── stress-tester/
-│       └── main.go               # Synthetic RFB load generator & benchmark runner
+│   ├── stress-tester/
+│   │   └── main.go               # Synthetic RFB load generator & benchmark runner
+│   └── synthetic-vnc/
+│       ├── main_dev.go           # Dev-only synthetic RFB target server (//go:build dev)
+│       └── main_prod.go          # Non-dev stub (//go:build !dev)
 ├── internal/
 │   ├── config/                   # Dual YAML parsing (config.yaml + targets.yaml) & validation
 │   ├── logger/                   # In-memory ring buffer slog handler & optional disk log
 │   ├── proxy/                    # Mode 1, Mode 2 matchmaker, sockcheck, zero-copy splice
+│   │   └── mode2_pairing.go      # Single-owner Mode 2 pairing handoff
 │   ├── telemetry/                # TCP_INFO RTT, bounded TCP SYN pingers, ring buffers
 │   └── web/                      # REST API, auth, brute-force rate limiter, WebSocket hub
 ├── web/
@@ -433,26 +440,50 @@ microvnc-relay/
 │   ├── README.md                 # Zero-build frontend workflow + manual QA matrix
 │   ├── test/                     # node:test suites for the pure helpers
 │   └── dist/                     # Embedded SPA assets (index.html, app.js, util.js, api.js, style.css)
+├── deploy/
+│   └── dev/                      # Gate 0 dev-only Docker harness (compose.yaml, Dockerfile, per-hop configs)
 ├── packaging/
 │   └── systemd/
 │       └── microvnc-relay.service
 ├── scripts/
-│   └── install-systemd.sh        # Auto-arch systemd installer (armhf, armv7, arm64, amd64)
+│   ├── check-docs.sh             # Documentation link / YAML / anchor guards
+│   ├── gate0-compose.sh          # Gate 0 dev data-plane compose scenarios
+│   ├── install-systemd.sh        # Auto-arch systemd installer (armhf, armv7, arm64, amd64)
+│   ├── prepare-cloned-image.sh   # Machine-id regeneration for cloned SD images
+│   ├── soak.sh                   # Remote soak harness
+│   └── verify-pi2.sh             # Pi 2 deployment verification helper
 ├── blueprints/
 │   └── BLUEPRINT.md
 ├── docs/
-│   ├── API.md                    # REST/WS reference (OpenAPI: openapi.yaml)
+│   ├── API.md                    # REST/WS reference
 │   ├── CONFIGURATION.md          # Every config key, default and range
+│   ├── INSTALL.md
 │   ├── QUICKSTART.md
+│   ├── SUPPORT.md
 │   ├── TROUBLESHOOTING.md
 │   ├── UPGRADING.md
+│   ├── WHY.md
+│   ├── openapi.yaml              # OpenAPI 3.1 machine-readable spec
+│   ├── images/                   # Screenshots used by README/INSTALL (dashboard.png, login.png, …)
 │   └── adr/                      # Architecture decision records
+├── assets/
+│   └── microvnc-relay-banner.jpg
+├── .github/
+│   ├── workflows/                # ci.yml, release.yml
+│   ├── ISSUE_TEMPLATE/
+│   ├── dependabot.yml
+│   └── pull_request_template.md
+├── .dockerignore
 ├── .gitignore
+├── CHANGELOG.md
+├── CODEOWNERS
+├── CONTRIBUTING.md
 ├── LICENSE
 ├── README.md
 ├── SECURITY.md
-├── CONTRIBUTING.md
 ├── config.example.yaml
+├── go.mod
+├── go.sum
 └── targets.example.yaml
 ```
 
@@ -460,7 +491,7 @@ microvnc-relay/
 
 ## 10. REST & WebSocket API Contract
 
-All REST endpoints return JSON and are mounted under `/api/v1` (active when `features.webui_enabled: true`). **Exception (Phase 2a)**: chain endpoints (`/api/v1/chain/*`) are served by the minimal chain API listener — active when `features.chain_api_enabled: true`, including headless deployments (`webui_enabled: false`).
+All REST endpoints return JSON and are mounted under `/api/v1` (active when `features.webui_enabled: true`). **Planned exception (Phase 2a, not implemented yet)**: chain endpoints (`/api/v1/chain/*`) will be served by the minimal chain API listener — active when `features.chain_api_enabled: true`, including headless deployments (`webui_enabled: false`).
 
 > The authoritative reference for the shipped API is [`docs/API.md`](../docs/API.md) (machine-readable: [`docs/openapi.yaml`](../docs/openapi.yaml)). Rows marked Phase 2a/2c/3 are roadmap items and are **not implemented yet**.
 
