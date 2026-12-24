@@ -630,7 +630,7 @@ if (elSetupForm) {
     const confirmPass = document.getElementById('setup-password-confirm').value;
 
     if (!setupToken) {
-      showSetupError('The one-time setup token is required. Read it from journalctl or docker logs.');
+      showSetupError('The one-time setup token is required. Read it from the journalctl output, or from the terminal output of a foreground run.');
       return;
     }
     if (!user) {

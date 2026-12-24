@@ -117,7 +117,7 @@ Source: `.agents/report/2026-12-24-phase-v-final.md` (V7–V8); raw artifacts un
 
 | Test | Load | Measured Physical Value | Target Budget | Status |
 |---|---|---|---|---|
-| **V7 Rated Load** | 32 Mode 1 streams + 8 WebSocket clients | **11,388 KB RSS** at 32 sessions (**11,408 KB** post-teardown, ≈ 11.1 MB); **219 FDs**; **132 goroutines** | < 35 MB | **PASS** |
+| **V7 Rated Load** | 32 Mode 1 streams + 8 WebSocket clients | **11,360 KB RSS** at 32 sessions + 8 WS (peak `VmHWM` **11,360 KB**); **11,388 KB** at 32 sessions with 7 WS; **11,408 KB** post-teardown (0 sessions, 0 WS, ≈ 11.1 MB); **219 FDs**; **132 goroutines** | < 35 MB | **PASS** |
 | **V8 Soak** | 7 h 09 m / 808 stages (planned 24 h) | Max RSS **9,952 KB** (≈ 9.7 MB), flat across the run (3.3× under the 32,768 KB threshold) | < 32 MB | **PARTIAL PASS** (circuit breaker aborted after a workstation→Pi network flap; relay never faulted) |
 
 ### Resolution Independence: Why 1080p and 4K Do Not Inflate RAM
@@ -265,7 +265,7 @@ To ensure this daemon remains under 35MB RSS and never wears out MicroSD flash s
 | Platform | Architecture | System RAM | Process Budget | Measured RSS |
 |---|---|---|---|---|
 | **Raspberry Pi 1 (A/B/B+) & Pi Zero / Zero W** | ARMv6 (`armv6l` / `armhf`, `GOARM=6`) | 256MB – 512MB | < 25 MB | **Not yet measured** (build + QEMU verified; physical soak pending) |
-| **Raspberry Pi 2 / Orange Pi Zero LTS** | ARMv7 (`armv7l`, `GOARM=7`) | 256MB – 512MB | < 30 MB | **~8.9 MB** (Raspberry Pi 2, 10 streams, 2026-10-17; **11,388 KB** at 32 sessions / **11,408 KB** post-teardown, 2026-12-22; Orange Pi Zero LTS not yet measured) |
+| **Raspberry Pi 2 / Orange Pi Zero LTS** | ARMv7 (`armv7l`, `GOARM=7`) | 256MB – 512MB | < 30 MB | **~8.9 MB** (Raspberry Pi 2, 10 streams, 2026-10-17; **11,360 KB** at 32 sessions + 8 WS / **11,408 KB** post-teardown, 2026-12-22; Orange Pi Zero LTS not yet measured) |
 | **Armbian TV Boxes** | ARMv7 / ARM64 | 512MB – 1GB | < 35 MB | **Not yet measured** |
 | **Raspberry Pi 3/4/5** | ARM64 (`aarch64`) | 1GB – 8GB | < 35 MB | **Not yet measured** |
 | **Linux Servers & Workstations** | x86-64 (`amd64`) | 1GB+ | < 40 MB | **Not yet measured** |
