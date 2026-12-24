@@ -25,7 +25,7 @@ An ultra-lightweight TCP relay, UltraVNC repeater, and visual management hub wit
 | [SECURITY.md](SECURITY.md) | Threat model and vulnerability disclosure |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Build, test and PR workflow |
 | [blueprints/BLUEPRINT.md](blueprints/BLUEPRINT.md) | Architecture specification and roadmap |
-| [docs/adr/](docs/adr/) | Architecture decision records |
+| [docs/adr/README.md](docs/adr/README.md) | Architecture decision records (indexed) |
 | [CHANGELOG.md](CHANGELOG.md) | Release history |
 
 ---
