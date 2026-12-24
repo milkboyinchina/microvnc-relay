@@ -56,7 +56,7 @@ pass/fail in the Phase V report.
 
 | # | Area | Steps | Expected |
 |---|---|---|---|
-| 1 | Header identity | Load the dashboard signed in | Version shows the server's real version (not `v0.1.0-alpha`); Hardware Profile shows `<arch> / <os>` and the Go version as reported by the server (e.g. `go1.26.10`, never `Go go...`); `unknown` only before the first frame |
+| 1 | Header identity | Load the dashboard signed in | Version shows the server's real version (not `v0.1.0-alpha`); Hardware Profile shows `<arch> / <os>` and the Go version as reported by the server (e.g. `go1.26.12`, never `Go go...`); `unknown` only before the first frame |
 | 2 | Telemetry badge | Watch the badge, then stop the relay for ~15 s | Starts `Connecting`, becomes `Live · Ns`, turns `Stale` after missed frames, then `Reconnecting in Ns` with backoff; no unbounded reconnect storm |
 | 3 | Hidden tab | Switch to another tab while disconnected | Badge reads `Paused (tab hidden)`; returning reconnects immediately |
 | 4 | Stats gauges | Generate traffic / connect a WS client | Heap Sys, WebSocket Clients (`n / max`), Mode 2 Pending (`server / viewer`), Admission Rejects (with breakdown) and Splice Directions/fallbacks all update at ~1 Hz |

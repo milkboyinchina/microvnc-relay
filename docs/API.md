@@ -479,7 +479,7 @@ Process, traffic and admission metrics, plus build identity.
   "total_cumulative_tx": 98765432,
   "active_sessions_count": 2,
   "version": "0.1.0-alpha",
-  "go_version": "go1.26.10",
+  "go_version": "go1.26.12",
   "os": "linux",
   "arch": "arm",
   "mode2_pending": {"server": 0, "viewer": 0},
@@ -520,7 +520,7 @@ are omitted only when the corresponding component is not wired):
 | `total_cumulative_rx` / `total_cumulative_tx` | uint64 | Byte totals since start or last reset. |
 | `active_sessions_count` | int | Active proxy sessions. |
 | `version` | string | ldflags version, else build-info version, else `"dev"` (`internal/web/api_metrics.go:261-280`). |
-| `go_version` | string | `runtime.Version()` (e.g. `go1.26.10`). |
+| `go_version` | string | `runtime.Version()` (e.g. `go1.26.12`). |
 | `os` / `arch` | string | `runtime.GOOS` / `runtime.GOARCH`. |
 | `mode2_pending` | object `{server, viewer}` | Waiting reverse servers / viewers; `0/0` when Mode 2 is disabled. |
 | `heap_sys_mb` | float | `runtime.MemStats.Sys` in MiB (total memory obtained from the OS). |

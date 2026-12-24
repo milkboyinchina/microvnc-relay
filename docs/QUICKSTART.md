@@ -9,7 +9,7 @@ surface see [API.md](API.md); for failures see
 
 ## 1. Requirements
 
-- **Go 1.26.10+** to build (`go.mod` pins the toolchain directive).
+- **Go 1.26.12+** to build (`go.mod` pins the toolchain directive).
 - **Linux** for production. Windows builds compile and run, but `--reload`
   (SIGHUP) is not supported there, and Hop 1 `TCP_INFO` RTT falls back to a
   no-op on non-Linux platforms.
