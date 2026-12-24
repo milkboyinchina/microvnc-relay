@@ -102,6 +102,8 @@ password. Measured on 2026-12-24 against a loopback relay:
 - A **5th failed attempt** triggers the full **15-minute pair lockout** (plus
   the shorter 2-minute IP-only backstop); during that lockout even the correct
   password gets 429 with a ~900 s `Retry-After`.
+- Separately, while another bcrypt check is in flight the handler returns 429
+  `Retry-After: 2` ("Credential verification is busy"); retry after those 2 s.
 - The limiter is **in memory only and never persisted**: restarting the daemon
   clears it immediately. Otherwise failure state clears on a successful login
   or after the 5-minute failure window lapses from the first failed attempt.

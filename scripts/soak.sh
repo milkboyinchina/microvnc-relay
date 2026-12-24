@@ -166,9 +166,10 @@ while (( SECONDS < END )); do
     echo "$STAGE_OUT"
 
     # Bounded settle after the generator exits so relay session teardown always
-    # completes before the next stage dials. Fast stages absorb this into the
-    # cadence below (the total stage window stays STAGE_SECONDS); overrun stages
-    # still get a guaranteed gap instead of back-to-back ramps.
+    # completes before the next stage dials. Stages that finish before the
+    # cadence absorb this sleep and stay at STAGE_SECONDS total; overrun stages
+    # add SETTLE_SECONDS on top as a guaranteed gap instead of back-to-back
+    # ramps (total window then STAGE_SECONDS + SETTLE_SECONDS).
     sleep "$SETTLE_SECONDS"
 
     # The stress tester exits as soon as it has sent bytes_per_stream. Hold the

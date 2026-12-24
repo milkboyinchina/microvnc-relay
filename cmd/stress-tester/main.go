@@ -4,9 +4,9 @@
 //
 // Safety: the harness NEVER runs on the Pi itself. It runs on the workstation
 // and dials the relay remotely. A watchdog polls the relay's public
-// /api/v1/auth/status heartbeat and aborts on 2 missed probes or >500ms RTT.
-// Every run is bounded by a hard context timeout (duration clamped to 30s).
-// No disk writes: results go to stdout only.
+// /api/v1/auth/status heartbeat (1 Hz, 3 s timeout) and aborts on 2 missed
+// probes or RTT above 1500 ms. Every run is bounded by a hard context timeout
+// (duration clamped to 30s). No disk writes: results go to stdout only.
 package main
 
 import (
