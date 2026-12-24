@@ -173,9 +173,10 @@ sudo systemctl start microvnc-relay
 ```
 
 An **HTTP 429 "too many attempts"** is a different thing: the in-memory login
-limiter, not a lost credential. You still know the password — wait for
-`Retry-After` or restart the service, and do **not** delete `auth.json` for it
-([docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)).
+limiter, not a lost credential. You still know the password — wait out the
+advertised `Retry-After` (a short progressive delay after 3 failures; a 5th
+failure triggers a 15-minute lockout) or restart the service, and do **not**
+delete `auth.json` for it ([docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)).
 
 ```yaml
 # /etc/microvnc-relay/targets.yaml

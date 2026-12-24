@@ -183,6 +183,81 @@ func TestLoginRateLimiterFailsClosedWhenAllEntriesAreLocked(t *testing.T) {
 	}
 }
 
+func TestLoginRateLimiterDelayProgression(t *testing.T) {
+	limiter := NewLoginRateLimiter()
+	limiter.baseDelay = time.Second
+
+	cases := []struct {
+		count int
+		want  time.Duration
+	}{
+		{count: 2, want: 0},
+		{count: 3, want: time.Second},
+		{count: 4, want: 2 * time.Second},
+		{count: 5, want: 4 * time.Second},
+		{count: 10, want: maxProgressiveDelay},
+	}
+	for _, tc := range cases {
+		if got := limiter.delayForCount(tc.count); got != tc.want {
+			t.Errorf("delayForCount(%d) = %v, want %v", tc.count, got, tc.want)
+		}
+	}
+}
+
+func TestLoginRateLimiterDelayExpiresAndEscalates(t *testing.T) {
+	limiter := NewLoginRateLimiter()
+	limiter.baseDelay = 20 * time.Millisecond
+	ip, user := "10.2.3.4", "admin"
+
+	for i := 1; i <= progressiveDelayThreshold; i++ {
+		locked, count, _ := limiter.RecordFailure(ip, user)
+		if locked || count != i {
+			t.Fatalf("failure %d: locked=%v count=%d", i, locked, count)
+		}
+	}
+
+	// The delay gate blocks immediately after the third failure...
+	locked, _, delay := limiter.Check(ip, user)
+	if locked {
+		t.Fatal("expected delay, not lockout, after 3 failures")
+	}
+	if delay <= 0 || delay > limiter.baseDelay {
+		t.Fatalf("delay after 3 failures = %v, want (0, %v]", delay, limiter.baseDelay)
+	}
+
+	// ...but not forever: once the time window passes, verification is allowed.
+	time.Sleep(2*limiter.baseDelay + 10*time.Millisecond)
+	locked, _, delay = limiter.Check(ip, user)
+	if locked || delay != 0 {
+		t.Fatalf("after delay expiry: locked=%v delay=%v, want false/0", locked, delay)
+	}
+
+	// The fourth failure increments the count and re-arms a longer delay.
+	locked, count, _ := limiter.RecordFailure(ip, user)
+	if locked || count != 4 {
+		t.Fatalf("4th failure: locked=%v count=%d, want false/4", locked, count)
+	}
+	_, _, delay = limiter.Check(ip, user)
+	if delay <= limiter.baseDelay || delay > 2*limiter.baseDelay {
+		t.Fatalf("delay after 4 failures = %v, want (%v, %v]", delay, limiter.baseDelay, 2*limiter.baseDelay)
+	}
+
+	time.Sleep(3*limiter.baseDelay + 10*time.Millisecond)
+	locked, _, delay = limiter.Check(ip, user)
+	if locked || delay != 0 {
+		t.Fatalf("after 4th delay expiry: locked=%v delay=%v, want false/0", locked, delay)
+	}
+
+	// The fifth failure now reaches the full lockout.
+	locked, count, lockoutDur := limiter.RecordFailure(ip, user)
+	if !locked || count != 5 || lockoutDur != limiter.lockout {
+		t.Fatalf("5th failure: locked=%v count=%d lockout=%v, want true/5/%v", locked, count, lockoutDur, limiter.lockout)
+	}
+	if locked, _, _ := limiter.Check(ip, user); !locked {
+		t.Fatal("expected lockout after 5th failure")
+	}
+}
+
 func TestLoginRateLimiterMetrics(t *testing.T) {
 	limiter := NewLoginRateLimiter()
 	limiter.lockout = 50 * time.Millisecond

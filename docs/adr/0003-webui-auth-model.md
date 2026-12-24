@@ -1,10 +1,11 @@
 # ADR 0003: WebUI authentication model
 
-- Status: Accepted
+- Status: Accepted (updated 2026-12-24: time-based progressive delay)
 - Date: 2026-12-22
-- Anchors: `internal/web/auth.go:112-145,320-357,681-721`,
-  `internal/web/rate_limit.go:42-60`, `internal/web/api_auth.go`,
-  `internal/web/server.go:55-62`, `internal/config/config.go:36-55`
+- Anchors: `internal/web/auth.go:112-145,324-357,681-721`,
+  `internal/web/rate_limit.go:18-25,45-76,153-211`,
+  `internal/web/api_auth.go:123-209`, `internal/web/server.go:55-62`,
+  `internal/config/config.go:36-55`
 
 ## Context
 
@@ -25,12 +26,17 @@ unbounded work per login attempt.
   goroutines (`internal/web/auth.go:47-51,722-760`).
 - Password policy is 10–72 bytes, not all whitespace, and different from the
   username, reported through typed errors
-  (`internal/web/auth.go:320-357`).
+  (`internal/web/auth.go:324-357`). Usernames are trimmed at setup/login and
+  during credential verification.
 - Sessions live in memory with HttpOnly, `SameSite=Strict` cookies, an
   absolute timeout and an optional idle timeout
   (`internal/web/auth.go:812-950`).
 - Login attempts are limited per IP+username with a shorter IP-only backstop
-  (`internal/web/rate_limit.go:42-59`).
+  (`internal/web/rate_limit.go:45-76`). After 3 failures a time-based
+  progressive delay (1.5 s, doubling, capped at 30 s) returns 429 with
+  `Retry-After` until the window expires; the 5th failure triggers the
+  15-minute pair lockout (2-minute IP backstop). The delay gate no longer
+  blocks a correct password beyond the advertised retry window.
 - Security events go to the bounded audit ring
   (`internal/web/api_helpers.go:37-64`).
 

@@ -113,6 +113,25 @@ func TestAuthSetupRequiresTokenAndCreatesExclusiveFile(t *testing.T) {
 	}
 }
 
+func TestAuthTrimsUsernameWhitespace(t *testing.T) {
+	useFastBcrypt(t)
+	a, _ := newTestAuthManager(t)
+	token := setupTokenForTest(t, a)
+
+	if err := a.SetAdminCredentials("  admin  ", "password123", token); err != nil {
+		t.Fatalf("SetAdminCredentials: %v", err)
+	}
+	if got := a.CurrentUsername(); got != "admin" {
+		t.Fatalf("stored username = %q, want trimmed %q", got, "admin")
+	}
+	if ok, err := a.VerifyCredentials(" admin ", "password123"); err != nil || !ok {
+		t.Fatalf("VerifyCredentials with padded username: ok=%v err=%v", ok, err)
+	}
+	if ok, err := a.VerifyCredentials("admin", "wrong"); err != nil || ok {
+		t.Fatalf("VerifyCredentials wrong password: ok=%v err=%v", ok, err)
+	}
+}
+
 func TestAuthPlaintextConfigHashIsUpgraded(t *testing.T) {
 	useFastBcrypt(t)
 	dir := t.TempDir()

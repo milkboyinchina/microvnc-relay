@@ -550,13 +550,12 @@ different from the username. Credentials are stored as a bcrypt hash in
   (Linux foreground), §6 (macOS), §7 (Windows).
 - **You are rate-limited (HTTP 429 "too many attempts").** This is the
   in-memory login limiter, *not* a lost credential — you still know the
-  password. Measured on 2026-12-24: after 3 failed logins for the same
-  IP+username, further attempts — **including the correct password** — are
-  rejected with 429 (`Retry-After: 2`) until the 5-minute failure window lapses
-  (a known, unfixed quirk: the limiter checks the failure count before it
-  verifies credentials). Restarting the service clears it immediately (the
-  limiter is never persisted). **Do not delete `auth.json`** for a 429: that
-  discards a perfectly good credential.
+  password. After 3 failed logins for the same IP+username a short
+  progressive delay applies (1.5 s, then 3 s, capped at 30 s): wait the
+  advertised `Retry-After` and the **correct password works again**. A 5th
+  failed attempt triggers the 15-minute lockout. Restarting the service
+  clears limiter state immediately (it is never persisted). **Do not delete
+  `auth.json`** for a 429: that discards a perfectly good credential.
 
 Full 429 guidance is in [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 

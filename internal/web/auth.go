@@ -238,7 +238,7 @@ func (a *AuthManager) initCredentials() {
 	// 2. Backward compatibility: load a hash from config.yaml, upgrade
 	// plaintext, and persist it to auth.json with O_EXCL.
 	if a.cfg.Security.PasswordHash != "" {
-		username := a.cfg.Security.Username
+		username := strings.TrimSpace(a.cfg.Security.Username)
 		if username == "" {
 			username = "admin"
 		}
@@ -685,7 +685,7 @@ func (a *AuthManager) VerifyCredentials(username, password string) (bool, error)
 
 	a.mu.RLock()
 	state := a.state
-	storedUser := a.username
+	storedUser := strings.TrimSpace(a.username)
 	storedHash := a.passwordHash
 	a.mu.RUnlock()
 
@@ -698,8 +698,8 @@ func (a *AuthManager) VerifyCredentials(username, password string) (bool, error)
 
 	// Always run exactly one bcrypt compare: on a username mismatch use the
 	// dummy hash instead of returning early (timing oracle for user
-	// enumeration).
-	credentialMatches := storedHash != "" && username == storedUser
+	// enumeration). Usernames are trimmed to match SetAdminCredentials.
+	credentialMatches := storedHash != "" && strings.TrimSpace(username) == storedUser
 	hashToCheck := storedHash
 	if !credentialMatches {
 		if dummy := dummyPasswordHashFor(storedHash); dummy != nil {

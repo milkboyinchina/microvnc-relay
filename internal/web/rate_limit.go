@@ -15,12 +15,14 @@ const (
 	// maxTrackedIPs bounds the limiter map. Each tracked login attempt may
 	// occupy two keys (IP+username pair and the IP backstop), so the map holds
 	// at most 256 entries total (~128 fully tracked attempts).
-	maxTrackedIPs       = 256
-	defaultMaxAttempts  = 5
-	defaultWindow       = 5 * time.Minute
-	defaultLockout      = 15 * time.Minute
-	defaultIPLockout    = 2 * time.Minute
-	progressiveDelayDur = 1500 * time.Millisecond
+	maxTrackedIPs             = 256
+	defaultMaxAttempts        = 5
+	defaultWindow             = 5 * time.Minute
+	defaultLockout            = 15 * time.Minute
+	defaultIPLockout          = 2 * time.Minute
+	progressiveDelayThreshold = 3
+	progressiveDelayDur       = 1500 * time.Millisecond
+	maxProgressiveDelay       = 30 * time.Second
 )
 
 type attemptState struct {
@@ -28,6 +30,7 @@ type attemptState struct {
 	firstFailed time.Time
 	lastFailed  time.Time
 	lockedUntil time.Time
+	delayUntil  time.Time
 }
 
 // LimiterStats is a point-in-time snapshot of the login limiter.
@@ -64,6 +67,7 @@ type LoginRateLimiter struct {
 	window      time.Duration
 	lockout     time.Duration
 	ipLockout   time.Duration
+	baseDelay   time.Duration
 
 	failures            atomic.Uint64
 	lockedRejections    atomic.Uint64
@@ -79,6 +83,7 @@ func NewLoginRateLimiter() *LoginRateLimiter {
 		window:      defaultWindow,
 		lockout:     defaultLockout,
 		ipLockout:   defaultIPLockout,
+		baseDelay:   progressiveDelayDur,
 	}
 }
 
@@ -146,8 +151,11 @@ func ipLimiterKey(ip string) string {
 }
 
 // Check evaluates whether an IP/username pair is locked out and whether the
-// progressive delay applies. The pair lockout takes precedence; the IP
-// backstop is reported with its own (shorter) remaining time.
+// time-based progressive delay gate is still active. A non-zero delay is the
+// remaining wait before the next credential verification is allowed; once it
+// expires Check returns zero so the attempt can proceed (including a correct
+// password). The pair lockout takes precedence; the IP backstop is reported
+// with its own (shorter) remaining time.
 func (l *LoginRateLimiter) Check(ip, username string) (locked bool, remainingLockout time.Duration, delay time.Duration) {
 	now := time.Now()
 
@@ -176,12 +184,30 @@ func (l *LoginRateLimiter) Check(ip, username string) (locked bool, remainingLoc
 		return true, remainingLockout, 0
 	}
 
-	if state, ok := l.attempts[accountLimiterKey(ip, username)]; ok && state.count >= 3 {
+	if state, ok := l.attempts[accountLimiterKey(ip, username)]; ok && now.Before(state.delayUntil) {
 		l.delayRejections.Add(1)
-		delay = progressiveDelayDur
+		delay = state.delayUntil.Sub(now)
 	}
 
 	return false, 0, delay
+}
+
+// delayForCount returns the progressive retry delay after count failed
+// attempts. The first delay applies after the third failure and doubles on each
+// subsequent failure until the lockout threshold, capped at maxProgressiveDelay.
+func (l *LoginRateLimiter) delayForCount(count int) time.Duration {
+	if l.baseDelay <= 0 || count < progressiveDelayThreshold {
+		return 0
+	}
+	shift := count - progressiveDelayThreshold
+	if shift > 5 {
+		shift = 5
+	}
+	d := l.baseDelay * time.Duration(1<<shift)
+	if d <= 0 || d > maxProgressiveDelay {
+		return maxProgressiveDelay
+	}
+	return d
 }
 
 // RecordFailure records a failed login attempt for the IP+username pair and
@@ -218,6 +244,13 @@ func (l *LoginRateLimiter) RecordFailure(ip, username string) (locked bool, coun
 	if count >= l.maxAttempts {
 		locked = true
 		lockoutDuration = l.lockout
+	}
+	if state, ok := l.attempts[pairKey]; ok {
+		if count >= l.maxAttempts {
+			state.delayUntil = time.Time{}
+		} else if d := l.delayForCount(count); d > 0 {
+			state.delayUntil = now.Add(d)
+		}
 	}
 
 	ipCount := l.bumpLocked(ipLimiterKey(ip), now, l.maxAttempts, l.ipLockout)

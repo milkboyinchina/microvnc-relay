@@ -2208,14 +2208,15 @@ func TestPasswordChangeEndpoint(t *testing.T) {
 func TestPasswordChangeEndpointRateLimited(t *testing.T) {
 	useFastBcrypt(t)
 	server, _ := newAuthServerWithConfigFile(t)
+	server.api.limiter.baseDelay = 25 * time.Millisecond
 	addr := "http://" + server.Addr()
 	cookie := loginCookie(t, addr, "admin", "secret123")
 
-	change := func() int {
+	change := func(current, newPass string) int {
 		t.Helper()
 		body, _ := json.Marshal(map[string]string{
-			"current_password": "wrong-password",
-			"new_password":     "a-brand-new-passphrase",
+			"current_password": current,
+			"new_password":     newPass,
 		})
 		req, _ := http.NewRequest(http.MethodPost, addr+"/api/v1/auth/password", bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
@@ -2231,12 +2232,155 @@ func TestPasswordChangeEndpointRateLimited(t *testing.T) {
 
 	// Three wrong guesses arm the progressive-delay gate.
 	for i := 0; i < 3; i++ {
-		if got := change(); got != http.StatusBadRequest {
+		if got := change("wrong-password", "a-brand-new-passphrase"); got != http.StatusBadRequest {
 			t.Fatalf("attempt %d: status %d, want 400", i+1, got)
 		}
 	}
-	if got := change(); got != http.StatusTooManyRequests {
+	if got := change("wrong-password", "a-brand-new-passphrase"); got != http.StatusTooManyRequests {
 		t.Fatalf("after 3 failures: status %d, want 429 from the limiter", got)
+	}
+	// After the advertised retry window the correct current password must be
+	// accepted (the old limiter blocked it for the full 5-minute window).
+	time.Sleep(2*25*time.Millisecond + 10*time.Millisecond)
+	if got := change("secret123", "a-brand-new-passphrase"); got != http.StatusOK {
+		t.Fatalf("after delay expiry with correct password: status %d, want 200", got)
+	}
+}
+
+func TestLoginTrimsUsernameWhitespace(t *testing.T) {
+	useFastBcrypt(t)
+	server, _ := newAuthServerWithConfigFile(t)
+	addr := "http://" + server.Addr()
+
+	if c := loginCookie(t, addr, "  admin  ", "secret123"); c == nil {
+		t.Fatal("login with padded username must succeed")
+	}
+}
+
+func postLogin(addr, user, pass string) (*http.Response, error) {
+	body, _ := json.Marshal(map[string]string{"username": user, "password": pass})
+	return http.Post(addr+"/api/v1/login", "application/json", bytes.NewReader(body))
+}
+
+// TestLoginProgressiveDelayExpiresAndCorrectPasswordSucceeds covers the
+// correct-password-429 fix: the progressive delay expires after Retry-After,
+// and a correct password is accepted instead of staying blocked for the
+// 5-minute failure window.
+func TestLoginProgressiveDelayExpiresAndCorrectPasswordSucceeds(t *testing.T) {
+	useFastBcrypt(t)
+	server, _ := newAuthServerWithConfigFile(t)
+	server.api.limiter.baseDelay = 40 * time.Millisecond
+	addr := "http://" + server.Addr()
+
+	for i := 0; i < progressiveDelayThreshold; i++ {
+		resp, err := postLogin(addr, "admin", "wrong-password")
+		if err != nil {
+			t.Fatalf("bad login %d: %v", i+1, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("bad login %d: status %d, want 401", i+1, resp.StatusCode)
+		}
+	}
+
+	// Immediately after 3 failures the gate rejects even the correct password.
+	for _, pass := range []string{"wrong-password", "secret123"} {
+		resp, err := postLogin(addr, "admin", pass)
+		if err != nil {
+			t.Fatalf("throttled login: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("before delay expiry (%q): status %d, want 429", pass, resp.StatusCode)
+		}
+		if resp.Header.Get("Retry-After") == "" {
+			t.Fatal("throttled response must include Retry-After")
+		}
+	}
+
+	// After the delay expires the correct password works and clears state.
+	time.Sleep(2*40*time.Millisecond + 10*time.Millisecond)
+	resp, err := postLogin(addr, "admin", "secret123")
+	if err != nil {
+		t.Fatalf("post-delay login: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("after delay expiry: status %d, want 200", resp.StatusCode)
+	}
+	if sessionCookieFor(t, resp.Cookies()) == nil {
+		t.Fatal("post-delay login returned no session cookie")
+	}
+}
+
+// TestLoginLockoutReachableAfterDelayWaits proves the 15-minute lockout is no
+// longer unreachable behind an always-on delay gate: attempts proceed after
+// each wait and the 5th failure locks the account.
+func TestLoginLockoutReachableAfterDelayWaits(t *testing.T) {
+	useFastBcrypt(t)
+	server, _ := newAuthServerWithConfigFile(t)
+	server.api.limiter.baseDelay = 30 * time.Millisecond
+	addr := "http://" + server.Addr()
+
+	for i := 0; i < progressiveDelayThreshold; i++ {
+		resp, err := postLogin(addr, "admin", "wrong-password")
+		if err != nil {
+			t.Fatalf("bad login %d: %v", i+1, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("bad login %d: status %d, want 401", i+1, resp.StatusCode)
+		}
+	}
+
+	// 4th attempt before the first delay expires is throttled.
+	resp, err := postLogin(addr, "admin", "wrong-password")
+	if err != nil {
+		t.Fatalf("throttled 4th: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("4th attempt before wait: status %d, want 429", resp.StatusCode)
+	}
+
+	time.Sleep(2*30*time.Millisecond + 10*time.Millisecond)
+	resp, err = postLogin(addr, "admin", "wrong-password")
+	if err != nil {
+		t.Fatalf("4th after wait: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("4th attempt after first wait: status %d, want 401", resp.StatusCode)
+	}
+
+	// The 5th attempt is delayed again (doubled) before it can be counted.
+	resp, err = postLogin(addr, "admin", "wrong-password")
+	if err != nil {
+		t.Fatalf("throttled 5th: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("5th attempt before second wait: status %d, want 429", resp.StatusCode)
+	}
+
+	time.Sleep(3*30*time.Millisecond + 10*time.Millisecond)
+	resp, err = postLogin(addr, "admin", "wrong-password")
+	if err != nil {
+		t.Fatalf("5th after wait: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("5th failure: status %d, want 429 lockout", resp.StatusCode)
+	}
+
+	// Once locked, even the correct password is rejected until lockout expiry.
+	resp, err = postLogin(addr, "admin", "secret123")
+	if err != nil {
+		t.Fatalf("locked correct login: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("correct password during lockout: status %d, want 429", resp.StatusCode)
 	}
 }
 

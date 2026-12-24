@@ -47,6 +47,7 @@ func (a *APIHandler) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
 		return
 	}
+	req.Username = strings.TrimSpace(req.Username)
 	if req.SetupToken == "" {
 		req.SetupToken = strings.TrimSpace(r.Header.Get("X-Setup-Token"))
 	}
@@ -131,6 +132,7 @@ func (a *APIHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
 		return
 	}
+	req.Username = strings.TrimSpace(req.Username)
 
 	// Lockout check: IP+username pair with the shorter IP-only backstop (DEC10).
 	if locked, remaining, delay := a.limiter.Check(clientIP, req.Username); locked {

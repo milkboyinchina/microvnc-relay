@@ -90,20 +90,26 @@ is disabled and the token is gone.
 This is the **login rate limiter**, not a lost credential — you still know the
 password. Measured on 2026-12-24 against a loopback relay:
 
-- 3 failed logins for the same IP+username return 401; the **4th attempt
-  returns 429** with `Retry-After: 2` and body
-  `{"error":"Too many failed login attempts. Please retry shortly.","retry_after_seconds":2}`.
-- **The correct password is also rejected with 429 while this throttle is
-  active** — a known, unfixed quirk: the limiter checks the failure count
-  before it verifies credentials.
+- 3 failed logins for the same IP+username return 401, then a **progressive
+  delay** starts: the next attempt within the retry window returns 429 with
+  `Retry-After` and body
+  `{"error":"Too many failed login attempts. Please retry shortly.","retry_after_seconds":N}`.
+  The delay starts at 1.5 s after the 3rd failure, doubles to 3 s after the
+  4th, and is capped at 30 s.
+- **The correct password is accepted again once `Retry-After` has passed**
+  (only the short delay window rejects it, not the whole failure window).
+  Waiting the advertised few seconds is enough.
+- A **5th failed attempt** triggers the full **15-minute pair lockout** (plus
+  the shorter 2-minute IP-only backstop); during that lockout even the correct
+  password gets 429 with a ~900 s `Retry-After`.
 - The limiter is **in memory only and never persisted**: restarting the daemon
-  clears it immediately (verified — the correct password returned 200 after a
-  restart). Otherwise it clears when the 5-minute failure window lapses from
-  the first failed attempt.
+  clears it immediately. Otherwise failure state clears on a successful login
+  or after the 5-minute failure window lapses from the first failed attempt.
 
 The limiter is keyed by IP+username (15 min lockout ceiling) with a 2 min
-IP-only backstop. If every tracked entry is locked, new attempts are rejected
-until entries expire; the saturation counter is visible in metrics.
+IP-only backstop. Usernames are trimmed and the limiter key is case-folded.
+If every tracked entry is locked, new attempts are rejected until entries
+expire; the saturation counter is visible in metrics.
 
 **Do not delete `auth.json` for a 429** — that discards a valid credential. If
 you actually forgot the password, use "Forgot the admin password" below.

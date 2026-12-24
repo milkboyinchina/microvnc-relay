@@ -36,7 +36,7 @@ Every request passes through, outermost first
 
 Clients behind a reverse proxy must preserve the real source address: the
 server deliberately does not trust `X-Forwarded-For`
-(`internal/web/rate_limit.go:85-96`).
+(`internal/web/rate_limit.go:90-101`).
 
 ### 1.2 Authentication
 
@@ -101,10 +101,20 @@ instead of the static file server's text 404 (`internal/web/api.go:184-188`).
 
 ### 1.5 Rate limiting and `Retry-After`
 
-Login, setup and password change share one bounded limiter keyed by
+Login, setup and password change share one bounded in-memory limiter keyed by
 IP+username (15-minute lockout) with a shorter IP-only backstop (2 minutes)
-(`internal/web/rate_limit.go:42-59`). Rejections return **429** with a JSON
-body and a `Retry-After` header. `ErrBcryptBusy` also returns 429 with
+(`internal/web/rate_limit.go:18-25,45-76`). Limiter keys trim and case-fold the
+username, unmap IPv4-mapped IPv6, group IPv6 by /64, and cap the map at 256
+entries; when every entry is locked new attempts fail closed.
+
+After 3 failed attempts for a pair a **time-based progressive delay** applies:
+the handler returns **429** with a JSON body and `Retry-After` without verifying
+credentials while the delay is active. The delay is 1.5 s after the 3rd
+failure, 3 s after the 4th, capped at 30 s; once it expires attempts proceed
+normally, so the correct password is accepted after waiting. The 5th failure
+reaches the 15-minute pair lockout (plus the 2-minute IP-only backstop), which
+rejects all attempts until it expires. A successful login or password change
+clears the pair's failure state. `ErrBcryptBusy` also returns 429 with
 `Retry-After: 2` while another bcrypt operation is in flight.
 
 ### 1.6 Endpoint summary
@@ -114,11 +124,11 @@ body and a `Retry-After` header. `ErrBcryptBusy` also returns 429 with
 | Method | Path | Auth | Success | Handler anchor |
 |---|---|---|---|---|
 | GET | `/api/v1/auth/status` | no | 200 | `internal/web/api_auth.go:13-27` |
-| POST | `/api/v1/auth/setup` | no | 200 | `internal/web/api_auth.go:30-119` |
-| POST | `/api/v1/login` | no | 200 | `internal/web/api_auth.go:122-207` |
-| POST | `/api/v1/logout` | no | 200 | `internal/web/api_auth.go:210-216` |
-| POST | `/api/v1/auth/password` | yes | 200 | `internal/web/api_auth.go:222-298` |
-| GET | `/api/v1/audit` | yes | 200 | `internal/web/api_auth.go:302-307` |
+| POST | `/api/v1/auth/setup` | no | 200 | `internal/web/api_auth.go:30-120` |
+| POST | `/api/v1/login` | no | 200 | `internal/web/api_auth.go:123-209` |
+| POST | `/api/v1/logout` | no | 200 | `internal/web/api_auth.go:212-218` |
+| POST | `/api/v1/auth/password` | yes | 200 | `internal/web/api_auth.go:224-300` |
+| GET | `/api/v1/audit` | yes | 200 | `internal/web/api_auth.go:304-309` |
 | GET | `/api/v1/devices` | yes | 200 | `internal/web/api_devices.go:17-28` |
 | POST | `/api/v1/devices` | yes | 201 | `internal/web/api_devices.go:31-93` |
 | PUT | `/api/v1/devices/{id}` | yes | 200 | `internal/web/api_devices.go:155-225` |
@@ -180,7 +190,7 @@ No other status is produced by the handler.
 Completes first-run setup. Public, but only valid while `setup_required` is
 true and a one-time token is pending.
 
-`internal/web/api_auth.go:30-119`
+`internal/web/api_auth.go:30-120`
 
 **Request**
 
@@ -212,7 +222,7 @@ to 64 KiB.
 
 Exchanges username/password for a session cookie. Public.
 
-`internal/web/api_auth.go:122-207`
+`internal/web/api_auth.go:123-209`
 
 **Request** `{"username": "admin", "password": "..."}` (≤ 64 KiB)
 
@@ -232,7 +242,7 @@ Exchanges username/password for a session cookie. Public.
 ### POST /api/v1/logout
 
 Revokes the presented session (if any) and clears both cookie names. Public
-and idempotent. `internal/web/api_auth.go:210-216`
+and idempotent. `internal/web/api_auth.go:212-218`
 
 **Response 200** `{"ok": true}` plus an expired `Set-Cookie` for both
 `uvnc_session` and `__Host-uvnc_session` (`ClearSessionCookie`,
@@ -243,7 +253,7 @@ and idempotent. `internal/web/api_auth.go:210-216`
 Changes the administrator password. Requires auth. The current session stays
 valid; all other sessions are revoked.
 
-`internal/web/api_auth.go:222-298`
+`internal/web/api_auth.go:224-300`
 
 **Request**
 
@@ -269,7 +279,7 @@ valid; all other sessions are revoked.
 ### GET /api/v1/audit
 
 Returns the bounded security audit ring. Requires auth.
-`internal/web/api_auth.go:302-307`
+`internal/web/api_auth.go:304-309`
 
 **Response 200**
 
@@ -530,7 +540,7 @@ are omitted only when the corresponding component is not wired):
 | `ws_version_rejections` | uint64 | Wrong `Sec-WebSocket-Version`. |
 | `ws_oversized_dropped` | uint64 | Payloads above the 64 KiB queue cap (dropped). |
 | `ws_ip_rejections` | uint64 | Per-IP cap rejections. |
-| `login_limiter` | object | `{tracked, failures, locked_rejections, delay_rejections, saturated_rejections}` (`internal/web/rate_limit.go:33-40`). |
+| `login_limiter` | object | `{tracked, failures, locked_rejections, delay_rejections, saturated_rejections}` (`internal/web/rate_limit.go:36-43`). |
 | `http_connections` | object | `{limit, active, accepted, rejected}` for the 256-connection limiter (`internal/web/server.go:229-235`). |
 | `audit_entries` | int | Entries currently in the audit ring. |
 | `admission` | object | Session admission snapshot (`internal/proxy/limits.go:59-71`). |
