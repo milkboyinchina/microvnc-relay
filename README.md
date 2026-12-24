@@ -16,17 +16,64 @@ An ultra-lightweight TCP relay, UltraVNC repeater, and visual management hub wit
 
 | Document | Contents |
 |---|---|
+| [docs/INSTALL.md](docs/INSTALL.md) | Install on Linux (systemd or not), macOS and Windows; verify, uninstall, platform limits |
 | [docs/QUICKSTART.md](docs/QUICKSTART.md) | Build, first run, WebUI, systemd install |
 | [docs/WHY.md](docs/WHY.md) | Why VNC in 2026, design rationale, footprint comparison |
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Every config key with type, default, meaning and reload behavior |
 | [docs/API.md](docs/API.md) · [docs/openapi.yaml](docs/openapi.yaml) | REST/WebSocket reference and OpenAPI 3.1 spec |
 | [docs/UPGRADING.md](docs/UPGRADING.md) | Migrating a pre-Phase-B config (new keys, password policy, `targets_file`) |
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Bind/auth/port/cross-compile/RSS failures and FAQ |
+| [docs/SUPPORT.md](docs/SUPPORT.md) | Where to ask for help, how to file a useful bug report |
 | [SECURITY.md](SECURITY.md) | Threat model and vulnerability disclosure |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Build, test and PR workflow |
 | [blueprints/BLUEPRINT.md](blueprints/BLUEPRINT.md) | Architecture specification and roadmap |
 | [docs/adr/README.md](docs/adr/README.md) | Architecture decision records (indexed) |
 | [CHANGELOG.md](CHANGELOG.md) | Release history |
+
+---
+
+## Quick Start
+
+Linux is the primary target. macOS and Windows build and run, but are secondary —
+see [platform limitations](docs/INSTALL.md#11-limitations-by-platform).
+
+**Build and run from source** (requires Go, version pinned in `go.mod`):
+
+```bash
+CGO_ENABLED=0 go build -ldflags "-s -w -X main.Version=$(git describe --tags --always)" \
+  -o microvnc-relay ./cmd/microvnc-relay
+./microvnc-relay -c config.yaml
+```
+
+**Linux (Debian, Ubuntu, Raspberry Pi OS, Armbian) — install as a systemd service:**
+
+```bash
+CGO_ENABLED=0 GOARCH=arm GOARM=7 go build -o microvnc-relay-linux-armv7 ./cmd/microvnc-relay
+sudo bash scripts/install-systemd.sh ./microvnc-relay-linux-armv7
+sudo systemctl start microvnc-relay
+sudo journalctl -u microvnc-relay -n 50 | grep -i "setup token"
+```
+
+**Windows (PowerShell):**
+
+```powershell
+$env:CGO_ENABLED=0; go build -ldflags "-s -w" -o microvnc-relay.exe ./cmd/microvnc-relay
+.\microvnc-relay.exe -c .\config.yaml
+```
+
+**macOS:**
+
+```bash
+CGO_ENABLED=0 go build -ldflags "-s -w" -o microvnc-relay ./cmd/microvnc-relay
+chmod +x ./microvnc-relay && ./microvnc-relay -c ./config.yaml
+```
+
+Then open `http://<web_bind>/`, paste the one-time setup token, and create the
+administrator account. There are **no default credentials**.
+
+Full instructions — including firewall rules, launchd/Task Scheduler setup,
+uninstall and rollback — are in **[docs/INSTALL.md](docs/INSTALL.md)**. No tagged
+releases are published yet, so build from source or from a CI artifact.
 
 ---
 
