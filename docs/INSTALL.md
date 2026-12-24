@@ -34,27 +34,65 @@ platform-gated. See §11 for the full comparison.
 
 ## 2. Download a release binary
 
-> **No tagged releases are published yet.** As of 2026-12-24 `git tag -l` is
-> empty and `gh release list` returns nothing, and no release workflow exists
-> in the repository yet. Until releases land, build from source (§3) or, once
-> the release workflow exists, download a CI-built artifact.
+> **No release has been published yet (as of 2026-12-24).** `git tag -l` is
+> empty and `gh release list` returns nothing. The release workflow now exists
+> (`.github/workflows/release.yml`): pushing a `v*.*.*` tag, or running it
+> manually via `workflow_dispatch` with a version input, builds the seven
+> assets below and attaches them plus `checksums.txt` to a GitHub Release.
+> It has never run yet, so there is nothing to download until the maintainer
+> publishes the first tag. Until then, build from source (§3). Watch the
+> [GitHub Releases page](https://github.com/milkboyinchina/microvnc-relay/releases)
+> for the first published release.
 
-<!-- RELEASE-ASSETS-TABLE: populated when the release workflow lands (task D-13) -->
+Once a release is published, its assets are built by
+`.github/workflows/release.yml` and named to match what the systemd installer
+already resolves from `uname -m` (`scripts/install-systemd.sh:32-40`), so a
+downloaded Linux binary can be passed straight to the installer without
+renaming:
 
-The asset naming convention the repository already uses is defined by the
-systemd installer, which picks a default binary name from `uname -m`
-(`scripts/install-systemd.sh:32-40`):
+| Release asset | Platform | Architecture | Matches on the target |
+|---|---|---|---|
+| `microvnc-relay-linux-armhf` | Linux | ARMv6 (`GOARM=6`) | `uname -s` = `Linux`, `uname -m` = `armv6l` (Raspberry Pi 1 / Zero) |
+| `microvnc-relay-linux-armv7` | Linux | ARMv7 (`GOARM=7`) | `uname -s` = `Linux`, `uname -m` = `armv7l` (Raspberry Pi 2 and other 32-bit ARMv7) |
+| `microvnc-relay-linux-arm64` | Linux | arm64 | `uname -s` = `Linux`, `uname -m` = `aarch64` |
+| `microvnc-relay-linux-amd64` | Linux | amd64 | `uname -s` = `Linux`, `uname -m` = `x86_64` |
+| `microvnc-relay-windows-amd64.exe` | Windows | amd64 | 64-bit Windows (`PROCESSOR_ARCHITECTURE` = `AMD64`; `uname` does not apply) |
+| `microvnc-relay-darwin-arm64` | macOS | arm64 | `uname -s` = `Darwin`, `uname -m` = `arm64` (Apple silicon) |
+| `microvnc-relay-darwin-amd64` | macOS | amd64 | `uname -s` = `Darwin`, `uname -m` = `x86_64` (Intel Mac) |
 
-| Architecture (`uname -m`) | Expected file name |
-|---|---|
-| `armv6l` | `./microvnc-relay-linux-armhf` |
-| `armv7l` (default) | `./microvnc-relay-linux-armv7` |
-| `aarch64` | `./microvnc-relay-linux-arm64` |
-| `x86_64` | `./microvnc-relay-linux-amd64` |
+The Linux `uname -m` values come from `scripts/install-systemd.sh:32-40`
+(`x86_64` also matches the Linux host that verified this guide). The macOS
+(`Darwin`, `arm64`, `x86_64`) and Windows identifiers are the standard
+platform values; they were not checked on macOS/Windows hardware here.
 
-Future release assets are expected to match this convention; the installer
-also falls back to a plain `./microvnc-relay` if the architecture-specific
-name is absent (`scripts/install-systemd.sh:60-68`).
+Download the asset for your target together with `checksums.txt` from the
+same release and verify the SHA-256 before running it. On **Linux**, run
+`sha256sum -c` (verified on this host on 2026-12-24 against a checksum list
+in the release's exact `<sha256>  <filename>` format; `--ignore-missing`
+skips assets you did not download):
+
+```bash
+sha256sum -c --ignore-missing checksums.txt
+# microvnc-relay-linux-armv7: OK
+```
+
+On **macOS**, the system utility is `shasum` **(untested on macOS hardware —
+only its checksum format was exercised on Linux below)**; download all assets
+or expect `FAILED open or read` for the ones you did not download:
+
+```bash
+shasum -a 256 -c checksums.txt
+# microvnc-relay-darwin-arm64: OK
+```
+
+On **Windows** there is no built-in `sha256sum`; compare the value with the
+matching line of `checksums.txt` using PowerShell **(untested)**:
+`Get-FileHash .\microvnc-relay-windows-amd64.exe -Algorithm SHA256`.
+
+The installer also falls back to a plain `./microvnc-relay` if the
+architecture-specific name is absent (`scripts/install-systemd.sh:60-68`).
+Then continue with §4 (Linux systemd) or run the binary per §6 (macOS) / §7
+(Windows).
 
 ## 3. Build from source
 

@@ -80,7 +80,10 @@ administrator account. There are **no default credentials**.
 
 Full instructions — including firewall rules, launchd/Task Scheduler setup,
 uninstall and rollback — are in **[docs/INSTALL.md](docs/INSTALL.md)**. No tagged
-releases are published yet, so build from source or from a CI artifact.
+releases are published yet: a release workflow now exists, but nothing is
+released until the maintainer pushes the first tag — see
+[Download a release binary](docs/INSTALL.md#2-download-a-release-binary) for
+the asset names and checksum verification, or build from source for now.
 
 ---
 
