@@ -75,11 +75,11 @@ during the migration window but will be removed in a future release.
 
 ### I cannot find the setup token
 
-It is printed to stderr (journal), not to the WebUI:
+It is printed to stderr (journal for a systemd install, terminal for a foreground
+run), not to the WebUI:
 
 ```bash
 sudo journalctl -u microvnc-relay -n 100 | grep -i "setup token"
-docker logs <container> 2>&1 | grep -i "setup token"
 ```
 
 It appears only while setup is required. If `auth.json` already exists, setup

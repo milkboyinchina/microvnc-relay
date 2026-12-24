@@ -134,7 +134,7 @@ server:
   targets_file: "targets.yaml" # Dedicated target list (top-level targets_file is deprecated)
 
 security:
-  auth_enabled: true           # First run requires the one-time token from journal/docker logs
+  auth_enabled: true           # First run requires the one-time token printed in the journal/terminal
   session_timeout_minutes: 1440
   session_idle_timeout_minutes: 0  # optional sliding idle expiry (0 = off)
 
@@ -150,9 +150,9 @@ access_control:
 A fresh install has **no default credentials**. On first start the relay prints a one-time setup token:
 
 ```bash
+# systemd install:
 sudo journalctl -u microvnc-relay -n 50 | grep -i "setup token"
-# Docker:
-docker logs <container> 2>&1 | grep -i "setup token"
+# foreground run: look for "One-time setup token:" in the terminal output
 ```
 
 Paste that token into the WebUI setup form along with the new administrator username and password (10–72 bytes). The token is held in memory only, is never served over HTTP, and is invalidated as soon as setup completes.

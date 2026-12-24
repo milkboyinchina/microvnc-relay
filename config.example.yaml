@@ -81,7 +81,8 @@ security:
   # On first launch with auth_enabled: true, the relay prints a one-time setup
   # token to stdout/journal. The WebUI setup form requires that token before it
   # will create administrator credentials (bcrypt, written to auth.json).
-  # Read it with: journalctl -u microvnc-relay | docker logs <container>
+  # Read it with: sudo journalctl -u microvnc-relay -n 50 | grep -i "setup token"
+  # (or look for "One-time setup token:" in the terminal output on a foreground run)
   # To reset: stop the service, delete auth.json, start the service, and use the
   # newly printed token. There is no default username or password.
   auth_enabled: true
