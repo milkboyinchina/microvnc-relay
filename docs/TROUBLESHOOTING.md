@@ -87,11 +87,26 @@ is disabled and the token is gone.
 
 ### Locked out: HTTP 429 / "too many attempts"
 
-The login limiter is in memory and keyed by IP+username (15 min lockout) with a
-2 min IP-only backstop. Wait for `Retry-After`, or restart the daemon to clear
-the limiter (it is never persisted). Repeated failures print the remaining
-lockout in the response. If every tracked entry is locked, new attempts are
-rejected until entries expire; the saturation counter is visible in metrics.
+This is the **login rate limiter**, not a lost credential — you still know the
+password. Measured on 2026-12-24 against a loopback relay:
+
+- 3 failed logins for the same IP+username return 401; the **4th attempt
+  returns 429** with `Retry-After: 2` and body
+  `{"error":"Too many failed login attempts. Please retry shortly.","retry_after_seconds":2}`.
+- **The correct password is also rejected with 429 while this throttle is
+  active** — a known, unfixed quirk: the limiter checks the failure count
+  before it verifies credentials.
+- The limiter is **in memory only and never persisted**: restarting the daemon
+  clears it immediately (verified — the correct password returned 200 after a
+  restart). Otherwise it clears when the 5-minute failure window lapses from
+  the first failed attempt.
+
+The limiter is keyed by IP+username (15 min lockout ceiling) with a 2 min
+IP-only backstop. If every tracked entry is locked, new attempts are rejected
+until entries expire; the saturation counter is visible in metrics.
+
+**Do not delete `auth.json` for a 429** — that discards a valid credential. If
+you actually forgot the password, use "Forgot the admin password" below.
 
 ### 401, 403 or 503 from the API
 
@@ -106,7 +121,12 @@ rejected until entries expire; the saturation counter is visible in metrics.
 ### Forgot the admin password
 
 Preferred: sign in and use **Account → Change password** (10–72 bytes; other
-sessions are revoked). If you cannot sign in:
+sessions are revoked). If you cannot sign in, delete `auth.json` and restart —
+setup re-opens with a **new** one-time token (verified end-to-end on Linux on
+2026-12-24: the new token differs from the old one and
+`GET /api/v1/auth/status` reports `setup_required: true` again).
+
+systemd install:
 
 ```bash
 sudo systemctl stop microvnc-relay
@@ -115,8 +135,18 @@ sudo systemctl start microvnc-relay
 sudo journalctl -u microvnc-relay -n 50 | grep -i "setup token"
 ```
 
-Then complete setup again. Anyone with access to that directory could do the
-same, which is why it is `0600` and owner-only.
+Foreground / source run (any platform): stop the process (Ctrl-C), delete
+`auth.json` from the directory holding the `config.yaml` you passed, restart,
+and read the new token from the terminal output. macOS and Windows variants
+(Windows has no `systemctl`/`sudo`/`rm`) are in [INSTALL.md](INSTALL.md) §4–§7.
+
+Then complete setup again with the new token. Anyone with access to that
+directory could do the same, which is why it is `0600` and owner-only.
+
+> This is **not** the HTTP 429 rate-limit lockout above. If you know the
+> password but get 429, do **not** delete `auth.json` — wait for the window to
+> lapse or restart the service. If login *seems* to succeed then 401s, it may
+> be the secure-cookie issue below, not a forgotten password.
 
 ### Session cookie is not sent (login seems to succeed then 401)
 

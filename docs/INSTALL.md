@@ -214,6 +214,26 @@ sudo journalctl -u microvnc-relay -n 50 | grep -i "setup token"
 
 See §8 for what to do with it.
 
+### Reset the admin password (systemd)
+
+If the password is **forgotten** (this is not the HTTP 429 rate-limit lockout —
+see §8), delete the credential file and re-run setup:
+
+```bash
+sudo systemctl stop microvnc-relay
+sudo rm /etc/microvnc-relay/auth.json
+sudo systemctl start microvnc-relay
+sudo journalctl -u microvnc-relay -n 50 | grep -i "setup token"
+```
+
+The relay prints a **new** one-time setup token (different from any previous
+one), `GET /api/v1/auth/status` reports `setup_required: true` again, and the
+WebUI setup form re-opens. Complete setup with the new token; `auth.json` is
+recreated with mode 0600. The mechanism was verified end-to-end on Linux on
+2026-12-24 with a foreground throwaway relay; the `systemctl`/`journalctl`
+wrapper is the standard systemd form and inherits this section's **(untested)**
+status on the guide's host.
+
 ## 5. Linux: without systemd
 
 Run the binary directly in the foreground:
@@ -247,6 +267,20 @@ runit, supervise the binary yourself (an OpenRC init script, or a runit service
 directory whose `run` script execs `microvnc-relay -c /etc/microvnc-relay/config.yaml`),
 and handle the PID file and SIGHUP reload (`microvnc-relay --reload`) manually
 if you want live reload.
+
+**Reset the admin password:** if the password is **forgotten** (not the HTTP
+429 limiter — see §8), stop the foreground process (Ctrl-C), delete `auth.json`
+from the directory holding the `config.yaml` you passed with `-c` (or the
+auto-detected one), and restart:
+
+```bash
+rm /path/to/config-dir/auth.json
+./microvnc-relay -c /path/to/config.yaml
+# read the new "One-time setup token:" line from the terminal output
+```
+
+Verified on Linux on 2026-12-24 (foreground run, loopback-only relay): the new
+token differs from the old one and setup re-opens.
 
 ## 6. macOS
 
@@ -312,6 +346,23 @@ if you want live reload.
    still works (`internal/proxy/proxy_other.go`); Hop 1 `TCP_INFO` RTT reports
    0 / unavailable (`internal/telemetry/tcpinfo_other.go`).
 
+**Reset the admin password (macOS)** — if the password is **forgotten** (not
+the HTTP 429 limiter, §8): stop the relay (Ctrl-C in the foreground terminal,
+or `launchctl unload ~/Library/LaunchAgents/com.microvnc.relay.plist` if you
+loaded the job from step 6), delete `auth.json` from the directory holding the
+`config.yaml` you passed (for the common case next to the binary, `./auth.json`),
+then restart and read the new token from the terminal output (or the launchd
+log file from step 6):
+
+```bash
+rm ./auth.json
+./microvnc-relay -c ./config.yaml
+```
+
+**(untested)** — not run on macOS hardware. The mechanism (delete `auth.json`
+→ new token → setup re-opens) was verified on Linux on 2026-12-24; the macOS
+commands are the standard foreground/launchd forms.
+
 ## 7. Windows
 
 1. **Obtain `microvnc-relay.exe`**: cross-compile from Linux (§3) or build
@@ -362,6 +413,29 @@ if you want live reload.
    - Hop 1 `TCP_INFO` RTT reports 0 / unavailable
      (`internal/telemetry/tcpinfo_other.go`).
 
+**Reset the admin password (Windows)** — if the password is **forgotten** (not
+the HTTP 429 limiter, §8): stop the relay (Ctrl+C in the console window, or end
+the task via Task Manager if it runs in the background), delete `auth.json` from
+the folder that holds your `config.yaml`, then restart `microvnc-relay.exe` and
+read the new "One-time setup token:" line from the console output.
+
+PowerShell **(untested)**:
+
+```powershell
+Remove-Item .\auth.json
+.\microvnc-relay.exe -c .\config.yaml
+```
+
+cmd.exe **(untested)**:
+
+```bat
+del auth.json
+microvnc-relay.exe -c config.yaml
+```
+
+The mechanism (delete `auth.json` → new token → setup re-opens) was verified on
+Linux on 2026-12-24; the Windows commands were not run on Windows.
+
 ## 8. First run
 
 This section applies to every platform; the platform sections above point here.
@@ -387,9 +461,27 @@ administrator username and password. Password policy
 different from the username. Credentials are stored as a bcrypt hash in
 `auth.json` (mode 0600) next to `config.yaml`.
 
-> **There are no default credentials.** If `auth.json` is lost, setup re-opens
-> with a new token; see the reset procedure in
-> [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+> **There are no default credentials.** If `auth.json` is lost or the password
+> is forgotten, setup re-opens with a new token; see the reset procedure in
+> [TROUBLESHOOTING.md](TROUBLESHOOTING.md) and the per-platform sections §4–§7.
+
+### Two different "lockouts" — do not confuse them
+
+- **You forgot the password.** Recovery is the reset above: stop the relay,
+  delete `auth.json` (next to `config.yaml`), restart, and complete setup again
+  with the newly printed token. Per-platform commands: §4 (Linux systemd), §5
+  (Linux foreground), §6 (macOS), §7 (Windows).
+- **You are rate-limited (HTTP 429 "too many attempts").** This is the
+  in-memory login limiter, *not* a lost credential — you still know the
+  password. Measured on 2026-12-24: after 3 failed logins for the same
+  IP+username, further attempts — **including the correct password** — are
+  rejected with 429 (`Retry-After: 2`) until the 5-minute failure window lapses
+  (a known, unfixed quirk: the limiter checks the failure count before it
+  verifies credentials). Restarting the service clears it immediately (the
+  limiter is never persisted). **Do not delete `auth.json`** for a 429: that
+  discards a perfectly good credential.
+
+Full 429 guidance is in [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 
 **Exposure rule (why the relay may refuse to start).**
 `EvaluateWebUIExposure` (`internal/config/config_validate.go:326-360`) refuses

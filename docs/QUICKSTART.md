@@ -70,9 +70,13 @@ administrator username and password. Password policy: **10–72 bytes**, not all
 whitespace, different from the username. Credentials are stored as a bcrypt
 hash in `auth.json` (0600) next to `config.yaml`.
 
-> There are no default credentials. If `auth.json` is lost, setup re-opens
-> with a new token; see the reset procedure in
-> [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+> There are no default credentials. If `auth.json` is lost or the password is
+> forgotten, stop the relay, delete `auth.json` (next to `config.yaml`) and
+> restart — setup re-opens with a new one-time token. The exact commands
+> differ by platform (systemd, foreground, macOS, Windows): see
+> [INSTALL.md](INSTALL.md) §4–§7 and [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+> An HTTP 429 "too many attempts" is the login limiter, not a lost credential
+> — do not delete `auth.json` for it.
 
 ## 4. Use the WebUI
 

@@ -148,7 +148,9 @@ sudo journalctl -u microvnc-relay -n 50 | grep -i "setup token"
 
 Paste that token into the WebUI setup form along with the new administrator username and password (10–72 bytes). The token is held in memory only, is never served over HTTP, and is invalidated as soon as setup completes.
 
-Change the password while signed in via **Account → Change password**. If you are locked out, the reset is explicit:
+Change the password while signed in via **Account → Change password**. If you
+**forgot the password**, the reset is explicit (systemd install shown — macOS,
+Windows and no-systemd variants are in [docs/INSTALL.md](docs/INSTALL.md)):
 
 ```bash
 sudo systemctl stop microvnc-relay
@@ -156,6 +158,11 @@ sudo rm /etc/microvnc-relay/auth.json
 sudo systemctl start microvnc-relay
 # read the newly printed setup token and complete setup again
 ```
+
+An **HTTP 429 "too many attempts"** is a different thing: the in-memory login
+limiter, not a lost credential. You still know the password — wait for
+`Retry-After` or restart the service, and do **not** delete `auth.json` for it
+([docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)).
 
 ```yaml
 # /etc/microvnc-relay/targets.yaml
