@@ -1,0 +1,154 @@
+name: release
+
+# Builds the seven supported static binaries and publishes them, together with
+# checksums.txt, to a GitHub Release. Triggered by pushing a version tag
+# (v*.*.*) or manually via workflow_dispatch with a version input (the release
+# action creates the tag on the dispatched commit).
+#
+# Asset names MUST match the defaults scripts/install-systemd.sh resolves from
+# `uname -m` (scripts/install-systemd.sh:32-40): armv6l -> ...-linux-armhf,
+# armv7l -> ...-linux-armv7, aarch64 -> ...-linux-arm64, x86_64 ->
+# ...-linux-amd64. Do not name them after the CI job names.
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version tag (e.g. v0.1.0-alpha)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # On a tag push github.ref_name is the tag (e.g. v0.1.0). On workflow_dispatch
+  # github.ref_name is the selected branch, so the required input wins.
+  VERSION: ${{ inputs.version || github.ref_name }}
+
+jobs:
+  build:
+    name: build ${{ matrix.asset }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-armhf
+            goos: linux
+            goarch: arm
+            goarm: "6"
+            asset: microvnc-relay-linux-armhf
+          - name: linux-armv7
+            goos: linux
+            goarch: arm
+            goarm: "7"
+            asset: microvnc-relay-linux-armv7
+          - name: linux-arm64
+            goos: linux
+            goarch: arm64
+            goarm: ""
+            asset: microvnc-relay-linux-arm64
+          - name: linux-amd64
+            goos: linux
+            goarch: amd64
+            goarm: ""
+            asset: microvnc-relay-linux-amd64
+          - name: windows-amd64
+            goos: windows
+            goarch: amd64
+            goarm: ""
+            asset: microvnc-relay-windows-amd64.exe
+          - name: darwin-arm64
+            goos: darwin
+            goarch: arm64
+            goarm: ""
+            asset: microvnc-relay-darwin-arm64
+          - name: darwin-amd64
+            goos: darwin
+            goarch: amd64
+            goarm: ""
+            asset: microvnc-relay-darwin-amd64
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Validate release version
+        run: |
+          if [[ ! "${VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::release version '${VERSION}' must look like vMAJOR.MINOR.PATCH"
+            exit 1
+          fi
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build static binary
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          GOARM: ${{ matrix.goarm }}
+          ASSET: ${{ matrix.asset }}
+        run: |
+          mkdir -p dist
+          go build -ldflags "-s -w -X main.Version=${VERSION}" -o "dist/${ASSET}" ./cmd/microvnc-relay
+          ls -l "dist/${ASSET}"
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Download release binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums.txt
+        run: |
+          cd dist
+          sha256sum microvnc-relay-* > checksums.txt
+          cat checksums.txt
+          test "$(wc -l < checksums.txt)" -eq 7
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@c062e08bd532815e2082a85e87e3ef29c3e6d191 # v2.0.8
+        with:
+          tag_name: ${{ env.VERSION }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ env.VERSION }}
+          generate_release_notes: true
+          prerelease: ${{ contains(env.VERSION, '-') }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/microvnc-relay-linux-armhf
+            dist/microvnc-relay-linux-armv7
+            dist/microvnc-relay-linux-arm64
+            dist/microvnc-relay-linux-amd64
+            dist/microvnc-relay-windows-amd64.exe
+            dist/microvnc-relay-darwin-arm64
+            dist/microvnc-relay-darwin-amd64
+            dist/checksums.txt
