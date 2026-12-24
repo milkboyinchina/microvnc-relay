@@ -30,7 +30,10 @@ The Linux-first status is not cosmetic: the zero-copy fast path
 `internal/proxy/proxy_other.go`), the Hop 1 RTT probe
 (`internal/telemetry/tcpinfo_linux.go` vs `tcpinfo_other.go`) and SIGHUP
 reload (`cmd/microvnc-relay/signal_posix.go` vs `signal_windows.go`) are all
-platform-gated. See §11 for the full comparison.
+platform-gated. None of them is a requirement for correctness: every platform
+builds and runs, and the non-Linux fallbacks preserve metering and half-close
+behavior. **On Windows, WSL2 runs the Linux binary with the full Linux feature
+set — see §7 "Windows via WSL".** See §11 for the full comparison.
 
 ## 2. Download a release binary
 
@@ -474,6 +477,42 @@ microvnc-relay.exe -c config.yaml
 The mechanism (delete `auth.json` → new token → setup re-opens) was verified on
 Linux on 2026-12-24; the Windows commands were not run on Windows.
 
+### Windows via WSL
+
+**WSL2 runs a real Linux kernel**, so inside a WSL2 distribution you run the
+**Linux binary** (§3 Linux target matching your distro's architecture) and get
+the full Linux feature set — not the reduced Windows feature set above:
+
+- `splice(2)` zero-copy fast path (same as native Linux)
+- Hop 1 `TCP_INFO` RTT
+- SIGHUP live reload (`--reload`)
+- systemd integration, if enabled in `/etc/wsl.conf`:
+
+  ```ini
+  [boot]
+  systemd=true
+  ```
+
+  Then restart the distribution (`wsl --shutdown` in PowerShell) and follow §4.
+
+**WSL1 does not implement `splice(2)`** — it translates Linux syscalls to
+Windows and returns `ENOSYS` for unsupported ones. The relay handles this
+automatically: on the first `splice(2)` call it treats `ENOSYS`/`EINVAL` as
+"not available on this kernel" and falls back to the userspace pooled-buffer
+path with metering intact (`internal/proxy/proxy_linux.go:118-124`). It runs,
+but without the zero-copy fast path — **use WSL2**.
+
+To confirm which path is active, check the metrics after a session has
+connected (`GET /api/v1/metrics`): `splice_directions_total` > 0 means the
+kernel fast path is in use; `splice_fallbacks_total` > 0 means the userspace
+fallback was taken.
+
+> **Networking note:** under WSL2's default NAT mode, ports bound inside WSL2
+> are reachable from the Windows host via `localhost`, but other LAN hosts need
+> a Windows port proxy (`netsh interface portproxy add ...`) and a firewall
+> rule. Windows 11 22H2+ with `networkingMode=mirrored` in `.wslconfig` exposes
+> WSL2 listeners on the LAN like a native process.
+
 ## 8. First run
 
 This section applies to every platform; the platform sections above point here.
@@ -640,3 +679,10 @@ behavior. Bandwidth metering still works on macOS/Windows.
 
 The systemd row cites `packaging/systemd/microvnc-relay.service` and
 `scripts/install-systemd.sh`, which exist only for Linux targets.
+
+**Windows via WSL.** WSL2 runs a real Linux kernel, so the **Linux binary**
+inside WSL2 has the full Linux column: `splice(2)`, `TCP_INFO` RTT, SIGHUP
+reload, and systemd (with `systemd=true` in `/etc/wsl.conf`). WSL1 does not
+implement `splice(2)`; the relay detects `ENOSYS`/`EINVAL` on the first call and
+falls back to the userspace path automatically, like native Windows. See §7
+"Windows via WSL".

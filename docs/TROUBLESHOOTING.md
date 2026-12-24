@@ -318,7 +318,12 @@ device, 8 WebSocket clients, 64 pending handshakes. Ceilings are enforced
 `targets.yaml`, credentials in `auth.json`, logs/metrics in RAM.
 
 **Is Windows supported?** It cross-compiles and is a secondary target, but
-production operation is Linux-first (splice, `TCP_INFO`, SIGHUP reload).
+production operation is Linux-first (splice, `TCP_INFO`, SIGHUP reload). The
+native Windows build runs with a userspace fallback — `splice(2)` is a fast
+path, not a hard requirement, and metering still works. For the full Linux
+feature set on Windows, run the **Linux binary under WSL2** (WSL1 lacks
+`splice(2)` and falls back automatically). See
+[INSTALL.md](INSTALL.md#windows-via-wsl) §7.
 
 **How do I report a security issue?** See [SECURITY.md](../SECURITY.md) (never
 a public issue with exploit details).

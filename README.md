@@ -35,7 +35,10 @@ An ultra-lightweight TCP relay, UltraVNC repeater, and visual management hub wit
 ## Quick Start
 
 Linux is the primary target. macOS and Windows build and run, but are secondary —
-see [platform limitations](docs/INSTALL.md#11-limitations-by-platform).
+`splice(2)` is an optimization, not a requirement: non-Linux builds fall back to a
+userspace pooled-buffer path with metering intact ([platform limitations](docs/INSTALL.md#11-limitations-by-platform)).
+On Windows, **WSL2** runs the Linux binary with the full Linux feature set (splice,
+`TCP_INFO` RTT, SIGHUP reload) — see [Windows via WSL](docs/INSTALL.md#windows-via-wsl).
 
 ![μVNC Relay dashboard: live 1 Hz telemetry, a 24 h bandwidth chart, and the registered VNC targets table](docs/images/dashboard.png)
 
