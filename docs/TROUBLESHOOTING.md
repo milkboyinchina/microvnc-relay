@@ -201,6 +201,19 @@ Keepalive (15 s) and `TCP_USER_TIMEOUT` (30 s) reap dead peers; a half-open
 socket can linger up to roughly those bounds. `idle_timeout_sec` (default 0 =
 off) adds an application-level idle close if you need a tighter bound.
 
+### Soak run shows heartbeat RTT spikes or watchdog aborts while the relay looks healthy
+
+`scripts/soak.sh` and `cmd/stress-tester -watchdog=true` probe the workstation→relay
+path (`/api/v1/auth/status` over HTTP), not the relay's CPU. A flaky Wi-Fi or
+overlay path (e.g. NetBird) can show RTT spikes of hundreds of milliseconds to
+several seconds while the relay stays near 10 MB RSS with low CPU. Check the path
+from the workstation (`ping`, overlay status, `curl` to the relay), then compare
+with the relay's own `/api/v1/metrics`. Thresholds: `soak.sh` aborts after two
+consecutive heartbeats above 500 ms or two failed probes; `stress-tester` aborts
+above 1500 ms RTT or two missed 1 Hz probes (3 s timeout each). If `/auth/status`
+is fast from the Pi itself and from another host, treat the abort as an
+environmental link issue rather than a relay regression.
+
 ---
 
 ## 4. Cross-compile and build issues
