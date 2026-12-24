@@ -55,7 +55,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Benchmarks with allocation reporting (splice ~373 MB/s, userspace metered forwarder, meter tick, telemetry payload) and a CI coverage job (SHA-pinned artifact upload).
 - `mode2_id` now validated as 0-999999 and `port`/`virtual_port` as 0 or 1-65535 (documented reverse-only exceptions); negative values rejected.
 
+### Verification (Phase V, closed 2026-12-24)
+
+Evidence: `.agents/report/2026-12-24-phase-v-final.md` (V1–V11 matrix) and `.agents/report/2026-12-22-phase-v-qa.md`; V7 attribution follows the independent QC correction in `.agents/report/2026-12-24-phase-v-qc.md`.
+
+- Rated-load RSS verified on a physical Raspberry Pi 2 (ARMv7): 32 Mode 1 streams + 8 WebSocket clients peaked at 11,360 KB RSS (11,388 KB at 32 sessions with 7 WS; 11,408 KB post-teardown), with 219 FDs and 132 goroutines — far under the 35 MB budget (V7 PASS).
+- Soak evidence: 7 h 09 m / 808 stages (of a planned 24 h) with max RSS 9,952 KB flat; the circuit-breaker abort was a workstation→Pi network flap and the relay never faulted (V8 PARTIAL PASS, accepted by the operator).
+- The systemd `MemoryHigh=32M`/`MemoryMax=48M` chain is now enforced on the Pi 2: the DTB bootargs carried `cgroup_disable=memory`, `cgroup_enable=memory` was added to `cmdline.txt`, and after reboot the memory controller is active with the limits persisting across restart and SIGHUP (V9 FIXED).
+- The Pi 1/Zero (ARMv6) physical soak remains deferred pending hardware (V10 DEFERRED).
+
+### Documentation
+
+- New `docs/INSTALL.md`: installation on Linux (systemd and non-systemd), macOS and Windows, with per-platform limitations, first-run setup-token handling, and admin password reset per platform.
+- New `## Quick Start` section in `README.md` with verified build-and-run commands for Linux, macOS and Windows, plus the WebUI dashboard screenshot.
+- Five real WebUI screenshots in `docs/images/` (first-run setup, login, dashboard, add-target form, target table) with a regeneration guide in `docs/images/README.md`.
+- The README's case-study narrative moved to `docs/WHY.md`; new `docs/SUPPORT.md` (where to ask, file issues, security disclosure) and an ADR index at `docs/adr/README.md`.
+- Corrected the README `targets.yaml` example: the root key is `targets:`, not `devices:` — the loader requires `targets:`.
+- Removed instructions for a production Docker image that does not exist from `README.md`, `docs/TROUBLESHOOTING.md`, `config.example.yaml` and the embedded WebUI; the only Dockerfile is the dev-only compose harness.
+- Hardware benchmark numbers in `README.md` now carry provenance (measurement date and source report); unmeasured platforms are marked "Not yet measured" instead of quoting unsourced figures.
+- Admin password reset and login-throttle behaviour documented per platform in `docs/INSTALL.md`: restarting the daemon clears the in-memory login limiter immediately; otherwise it only lapses when the 5-minute failure window expires.
+
 ### Gate 0 — Phase 1 Audit Hardening
+
+> **Historical note (October 2026):** the status below described the project when Gate 0 was written (commit `b264112`, 2026-10-21) and is preserved as a snapshot, not rewritten. For the current verification status see the `Verification (Phase V)` subsection under [Unreleased] above.
 
 > **Gate 0 status: code-complete; evidence not yet closed.** CI is green on `f9a6a65` (run 39535071455): amd64 test/race/vet, QEMU arm32, GOARM=6 QEMU, all cross-builds, govulncheck, fuzz, and the dev compose harness. The committed 24h soak artifact reports 2,920 stages, max RSS 10,084 KB, and no circuit breaker, but its producing runner has not yet been reconciled with `scripts/soak.sh`. Rated-load RSS (32 streams + 8 WebSocket clients) and the systemd `MemoryHigh=32M`/`MemoryMax=48M` chain remain unverified: no artifact exists, and the deployed unit used `GOMEMLIMIT=48MiB`/`MemoryMax=128M` with the memory cgroup unavailable. The Pi 1/Zero (ARMv6) physical soak is deferred pending hardware; the `GOARM=6` binary passes the QEMU arm/v7 + `GOARM=6` suite and starts on a Pi 2 (ARMv7) without `SIGILL`, and is expected to work on Pi 1, but the previous ARMv6 smoke-test RSS/stream numbers are retracted pending a reproducible transcript.
 
