@@ -23,7 +23,7 @@
 
 The project is organized into **4 incremental phases plus a Gate 0 hardening pass**, sorted by technical dependency and operational value:
 
-> **Provenance (17 Oct 2026)**: The Gate 0 → 2a → 2b → 2c structure and the hardened checklist items below derive from the consolidated five-reviewer AI audit (`blueprints/ai-reponses/consolidated-response.md`). The immediate-next-hop routing-vs-metadata separation was unanimously retained; the zero-credential subnet-ACL trust model, uncapped hop depth, and the binary refused/timeout error taxonomy were rejected and replaced.
+> **Provenance (17 Oct 2026)**: The Gate 0 → 2a → 2b → 2c structure and the hardened checklist items below derive from the consolidated five-reviewer AI audit. The immediate-next-hop routing-vs-metadata separation was unanimously retained; the zero-credential subnet-ACL trust model, uncapped hop depth, and the binary refused/timeout error taxonomy were rejected and replaced. The raw audit transcripts (ChatGPT, Claude, DeepSeek, Ministral, Argon) were removed from the published tree on 2026-12-24 as unedited working notes; they are archived in the maintainer's local operator artifacts, not in this repository.
 
 ### Phase 1: Core Proxy Engine, Security Hardening & Edge PoC (COMPLETED)
 - **Target**: Debian 12/13 on Raspberry Pi 1/Zero (`armv6l` / `armhf`) & Raspberry Pi 2 (`armv7l`).
@@ -48,7 +48,7 @@ The project is organized into **4 incremental phases plus a Gate 0 hardening pas
 
 ### Gate 0: Phase 1 Audit Hardening (BEFORE PHASE 2)
 - **Target**: Close all verified code-level defects and lifecycle gaps in already-shipped Phase 1 features **before any Phase 2 control-plane code is written**.
-- **Provenance**: P0 items from the consolidated five-reviewer audit (`blueprints/ai-reponses/consolidated-response.md`, 17 Oct 2026). Four items were fixed same-day (marked `[x]` below); the remainder are tracked here.
+- **Provenance**: P0 items from the consolidated five-reviewer audit (17 Oct 2026). Four items were fixed same-day (marked `[x]` below); the remainder are tracked here.
 - **Gate 0 Checklist**:
   - [x] **Auth Bootstrap — no default credentials** *(fixed 17 Oct 2026)*: removed the default `admin`/bcrypt hash from shipped defaults — a fresh install must complete first-run setup (`auth.json`) before any session can be issued.
   - [x] **Auth Bootstrap (remainder)**: bind first-run setup to localhost or a one-time setup token printed to stdout/journal; hard-403 once `auth.json` exists; atomic `O_EXCL` + mutex on setup (closes the concurrent first-run race); define the password-reset procedure (deleting `auth.json` currently re-opens setup).
