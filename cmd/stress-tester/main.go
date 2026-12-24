@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -34,6 +35,10 @@ const (
 	heartbeatPeriod = 1 * time.Second
 	heartbeatBudget = 3 * time.Second
 	maxRTT          = 1500 * time.Millisecond
+	// echoDrainTimeout bounds how long a stream waits for the peer to echo and
+	// close after our half-close. Echo targets finish in one RTT; non-echo
+	// targets are bounded by the relay's half_close_timeout_sec.
+	echoDrainTimeout = 5 * time.Second
 )
 
 var (
@@ -49,6 +54,7 @@ var (
 	bytesPer    = flag.Int("bytes-per-stream", 1048576, "Bytes to transfer per stream in concurrency mode")
 	watchdog    = flag.Bool("watchdog", true, "Enable heartbeat circuit breaker (remote topology only)")
 	spawnTgts   = flag.Int("spawn-targets", 0, "Synthetic echo targets to spawn for loopback topology (0 = auto = concurrency)")
+	verifyEcho  = flag.Bool("verify-echo", false, "Verify echoed payload bytes on remote runs (target must be an echo server)")
 )
 
 func isLoopback(host string) bool {
@@ -278,7 +284,66 @@ func (s *stats) addErr(format string, args ...any) {
 	}
 }
 
+// echoOutcome is the result of draining the peer's echo for one stream.
+type echoOutcome struct {
+	bytes int64
+	err   error
+}
+
+// readEchoes consumes bytes echoed back by the relay while pumpStream writes.
+// Without a reader, echoed bytes pile up in the receive queue and Close emits
+// RST instead of FIN. RST is not retransmitted, so a lossy overlay link can
+// drop it and leave the relay holding an admission slot until TCP keepalive
+// expiry (Phase V finding F-V-10).
+func readEchoes(conn net.Conn, payload []byte, totalBytes int, verify bool) echoOutcome {
+	buf := make([]byte, len(payload))
+	var out echoOutcome
+	var checked int
+	for {
+		n, err := conn.Read(buf)
+		if n > 0 {
+			out.bytes += int64(n)
+			if verify {
+				if checked+n > totalBytes {
+					out.err = fmt.Errorf("echo overrun: got more than %d bytes", totalBytes)
+					return out
+				}
+				for i := 0; i < n; {
+					pos := (checked + i) % len(payload)
+					seg := n - i
+					if seg > len(payload)-pos {
+						seg = len(payload) - pos
+					}
+					if !bytes.Equal(buf[i:i+seg], payload[pos:pos+seg]) {
+						out.err = fmt.Errorf("echo mismatch at offset %d", checked+i)
+						return out
+					}
+					i += seg
+				}
+				checked += n
+			}
+		}
+		if err != nil {
+			if verify {
+				switch {
+				case errors.Is(err, io.EOF) && checked != totalBytes:
+					out.err = fmt.Errorf("echo read: got %d of %d bytes: %w", checked, totalBytes, err)
+				case errors.Is(err, io.EOF):
+					// All expected bytes verified and the peer closed cleanly.
+				case checked != totalBytes:
+					out.err = fmt.Errorf("echo read after %d of %d bytes: %w", checked, totalBytes, err)
+				}
+			}
+			return out
+		}
+	}
+}
+
 func pumpStream(ctx context.Context, dialAddr string, totalBytes int, rateMB float64, verifyEcho bool, st *stats) {
+	if totalBytes <= 0 {
+		st.addErr("bytes-per-stream must be > 0")
+		return
+	}
 	conn, err := net.DialTimeout("tcp", dialAddr, 5*time.Second)
 	if err != nil {
 		st.addErr("dial %s: %v", dialAddr, err)
@@ -301,19 +366,38 @@ func pumpStream(ctx context.Context, dialAddr string, totalBytes int, rateMB flo
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 
+	// Drain echoes concurrently for the whole stream: a real viewer reads while
+	// it writes, and unread data would otherwise backpressure the relay and force
+	// a RST on Close.
+	echoCh := make(chan echoOutcome, 1)
+	go func() {
+		echoCh <- readEchoes(conn, payload, totalBytes, verifyEcho)
+	}()
+
 	throttle := time.Duration(0)
 	if rateMB > 0 {
 		// Pacing per 32KB chunk.
 		throttle = time.Duration(float64(len(payload)) / (rateMB * 1024 * 1024) * float64(time.Second))
 	}
 
+	var echoOut *echoOutcome
 	sent := 0
-	echoBuf := make([]byte, len(payload))
 	for sent < totalBytes {
 		select {
 		case <-ctx.Done():
 			return
 		default:
+		}
+		if echoOut == nil {
+			select {
+			case out := <-echoCh:
+				echoOut = &out
+			default:
+			}
+		}
+		if verifyEcho && echoOut != nil && echoOut.err != nil {
+			st.addErr("%v", echoOut.err)
+			return
 		}
 		chunk := len(payload)
 		if sent+chunk > totalBytes {
@@ -326,18 +410,6 @@ func pumpStream(ctx context.Context, dialAddr string, totalBytes int, rateMB flo
 		}
 		st.bytesTx.Add(uint64(chunk))
 		sent += chunk
-		if verifyEcho {
-			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-			if _, err := io.ReadFull(conn, echoBuf[:chunk]); err != nil {
-				st.addErr("echo read: %v", err)
-				return
-			}
-			st.bytesRx.Add(uint64(chunk))
-			if !bytes.Equal(echoBuf[:chunk], payload[:chunk]) {
-				st.addErr("echo mismatch at offset %d", sent)
-				return
-			}
-		}
 		if throttle > 0 {
 			select {
 			case <-ctx.Done():
@@ -345,6 +417,37 @@ func pumpStream(ctx context.Context, dialAddr string, totalBytes int, rateMB flo
 			case <-time.After(throttle):
 			}
 		}
+	}
+
+	// Half-close the write side (FIN, retransmitted by TCP if the overlay drops
+	// it) instead of Close, then drain the remaining echo until peer EOF. This
+	// keeps the receive queue empty so the final Close is a clean FIN, and lets
+	// the relay release the session slot immediately.
+	if tcpConn, ok := conn.(*net.TCPConn); ok {
+		if err := tcpConn.CloseWrite(); err != nil {
+			st.addErr("close write: %v", err)
+			return
+		}
+	}
+	drainDeadline := time.Now().Add(echoDrainTimeout)
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(drainDeadline) {
+		drainDeadline = deadline
+	}
+	_ = conn.SetReadDeadline(drainDeadline)
+	if echoOut == nil {
+		select {
+		case out := <-echoCh:
+			echoOut = &out
+		case <-ctx.Done():
+			return
+		}
+	}
+	if echoOut.bytes > 0 {
+		st.bytesRx.Add(uint64(echoOut.bytes))
+	}
+	if verifyEcho && echoOut.err != nil {
+		st.addErr("%v", echoOut.err)
+		return
 	}
 	st.streamsOK.Add(1)
 }
@@ -378,12 +481,13 @@ func runConcurrency(ctx context.Context, log *slog.Logger) error {
 	}
 
 	st := &stats{}
+	verifyEcho := eng != nil || *verifyEcho
 	var wg sync.WaitGroup
 	for _, a := range dialAddrs {
 		wg.Add(1)
 		go func(addr string) {
 			defer wg.Done()
-			pumpStream(wctx, addr, *bytesPer, *rateMB, eng != nil, st)
+			pumpStream(wctx, addr, *bytesPer, *rateMB, verifyEcho, st)
 		}(a)
 	}
 	wg.Wait()

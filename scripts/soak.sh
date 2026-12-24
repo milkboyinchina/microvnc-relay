@@ -26,6 +26,7 @@ BYTES_PER_STREAM="1048576"
 SSH_HOST=""
 RSS_LIMIT_KB="32768"
 HEARTBEAT_MS_LIMIT="500"
+SETTLE_SECONDS="1"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -40,6 +41,7 @@ while [[ $# -gt 0 ]]; do
         --ssh-host) SSH_HOST="$2"; shift 2 ;;
         --rss-limit-kb) RSS_LIMIT_KB="$2"; shift 2 ;;
         --heartbeat-ms) HEARTBEAT_MS_LIMIT="$2"; shift 2 ;;
+        --settle-seconds) SETTLE_SECONDS="$2"; shift 2 ;;
         -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
     esac
@@ -162,6 +164,12 @@ while (( SECONDS < END )); do
         -bytes-per-stream "$BYTES_PER_STREAM" \
         -watchdog=true 2>&1 || true)"
     echo "$STAGE_OUT"
+
+    # Bounded settle after the generator exits so relay session teardown always
+    # completes before the next stage dials. Fast stages absorb this into the
+    # cadence below (the total stage window stays STAGE_SECONDS); overrun stages
+    # still get a guaranteed gap instead of back-to-back ramps.
+    sleep "$SETTLE_SECONDS"
 
     # The stress tester exits as soon as it has sent bytes_per_stream. Hold the
     # stage open to the configured cadence so a 24h run produces ~2,880 stages
