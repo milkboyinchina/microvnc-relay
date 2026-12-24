@@ -22,6 +22,7 @@ By contributing you agree that your work is licensed under the
 |---|---|---|
 | Go | `go.mod` toolchain (Go 1.26+) | build, tests, cross-builds |
 | Node.js | ≥ 18 (24 used in this repo) | `node:test` frontend helper tests, module syntax checks |
+| Python | 3.x | `scripts/check-docs.sh` documentation guards |
 | Docker / Compose | current | optional Gate 0 data-plane harness |
 
 No `npm install` is required: the frontend has no dependencies.
@@ -66,6 +67,15 @@ node --input-type=module --check < web/dist/api.js
 > Node 24's test runner treats positional arguments as files/globs, so
 > `node --test web/test/` fails with `MODULE_NOT_FOUND`. Use `node --test` or
 > `node --test "web/test/*.test.mjs"`.
+
+Documentation integrity guards (relative links, documented YAML examples,
+version drift, image sizes, release asset names, Go source anchors):
+
+```bash
+bash scripts/check-docs.sh       # all 6 checks must print PASS
+```
+
+This script also runs in CI as the blocking `docs checks` job.
 
 ## 5. Cross-build matrix
 
