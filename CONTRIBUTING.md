@@ -174,6 +174,6 @@ request. Human-authored docs belong in `docs/` or the root as described above.
 
 ## 11. Questions
 
-Open a discussion/issue, or read the architecture notes in
+Open an issue (see [docs/SUPPORT.md](docs/SUPPORT.md)), or read the architecture notes in
 [`blueprints/BLUEPRINT.md`](blueprints/BLUEPRINT.md) and the ADRs in
 [`docs/adr/`](docs/adr/).
